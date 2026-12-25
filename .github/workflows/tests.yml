@@ -37,3 +37,24 @@ jobs:
           FASTOR_TEST_LOG: ${{ runner.temp }}/server.log
       - if: failure()
         run: cat "$RUNNER_TEMP/server.log" || true
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+        env:
+          fail-fast: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: composer install --no-interaction --no-progress
+      - run: php docs/test.php
+      - run: pip install -r docs/requirements.txt
+      - run: python3 docs/build.py

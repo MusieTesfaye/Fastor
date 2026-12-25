@@ -7,6 +7,7 @@ what changes for existing apps.
 
 ### Added
 
+- Documentation site in `docs/`, with a tutorial, guides and a reference. Its examples are tests.
 - `UploadedFile` parameters for files in multipart forms, `$request->uploads()` for several, and
   `TestClient::upload()`. They are in the OpenAPI document too.
 - `fastor dev` starts the server again when a file changes.

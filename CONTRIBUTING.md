@@ -43,6 +43,17 @@ Fastor follows the [PSR-12](https://www.php-fig.org/psr/psr-12/) coding standard
 Code between two operations that can wait (I/O, `usleep`, channels) runs alone. Anything that is
 checked before such an operation has to be checked again after it.
 
+## Documentation
+
+The site is built from the Markdown files in `docs/pages`. A new page also goes into `NAV` in
+`docs/build.py`.
+
+```bash
+php docs/test.php            # runs the examples, and compares the answers with those on the page
+pip install -r docs/requirements.txt
+python3 docs/build.py        # writes docs/_site and checks the links. Open index.html
+```
+
 ## Adding Custom Validators
 
 To add a new built-in validator:

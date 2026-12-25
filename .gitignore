@@ -7,4 +7,5 @@ test_output.txt
 .phpunit.result.cache
 cache/
 test_cache_dir/
-docs/
+docs/_site/
+__pycache__/

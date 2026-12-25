@@ -34,6 +34,8 @@ vendor/bin/fastor dev
 
 Open [localhost:8000/docs](http://localhost:8000/docs) for the generated documentation.
 
+Learn Fastor step by step in the [tutorial](docs/pages/first-steps.md).
+
 ## Installation
 
 | PHP | OpenSwoole 26.11 | Swoole 6.3 |
