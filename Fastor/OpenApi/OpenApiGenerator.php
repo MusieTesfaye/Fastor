@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Fastor;
+namespace Fastor\OpenApi;
 
+use Fastor\Attributes\Tag;
 use Fastor\Auth\SecurityScheme;
+use Fastor\DependencyInjection\Container;
 use Fastor\Routing\Endpoint;
 use Fastor\Routing\Parameter;
 use Fastor\Routing\Source;
@@ -68,10 +70,13 @@ class OpenApiGenerator
     private function operation(Endpoint $endpoint, string $path, array $pathParams): array
     {
         $options = $endpoint->options;
-        $operation = ['summary' => $options['summary'] ?? $path];
+        $operation = [
+            'operationId' => strtolower($endpoint->method) . preg_replace('/[^a-zA-Z0-9]+/', '_', rtrim($path, '}/')),
+            'summary' => $options['summary'] ?? $path,
+        ];
 
         $tags = $options['tags'] ?? [];
-        foreach ($endpoint->reflection->getAttributes(Attributes\Tag::class) as $attribute) {
+        foreach ($endpoint->reflection->getAttributes(Tag::class) as $attribute) {
             $tags[] = $attribute->newInstance()->name;
         }
         if ($tags !== []) {
@@ -107,6 +112,9 @@ class OpenApiGenerator
                 'content' => ['application/json' => ['schema' => $this->errorSchema()]],
             ];
         }
+        foreach ($options['responses'] ?? [] as $code => $description) {
+            $operation['responses'][(string) $code] = ['description' => $description] + ($operation['responses'][(string) $code] ?? []);
+        }
         if ($security !== []) {
             $operation['security'] = [$security];
         }
@@ -121,14 +129,15 @@ class OpenApiGenerator
             switch ($param->source) {
                 case Source::Dependency:
                 case Source::Service:
-                    $factory = $this->container->factory($param->key);
+                    $factory = $this->container->origin($param->key);
                     if ($factory instanceof SecurityScheme) {
                         foreach ($factory->securityScheme() as $name => $scheme) {
                             $this->securitySchemes[$name] = $scheme;
                             $security[$name] = [];
                         }
                     }
-                    if ($factory !== null || str_ends_with($param->key, '::__invoke')) {
+                    // Values set by hand have no parameters.
+                    if ($factory !== null || !$this->container->has($param->key) || str_ends_with($param->key, '::__invoke')) {
                         $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security);
                     }
                     break;
@@ -146,7 +155,7 @@ class OpenApiGenerator
                     $schema = $this->classSchema(new \ReflectionClass($param->signature));
                     foreach ($schema['properties'] as $name => $property) {
                         $parameters["query:$name"] = [
-                            'name' => $name,
+                            'name' => is_array($property) && in_array('array', (array) ($property['type'] ?? []), true) ? $name . '[]' : $name,
                             'in' => 'query',
                             'required' => in_array($name, $schema['required'] ?? [], true),
                             'schema' => $property,
@@ -331,10 +340,11 @@ class OpenApiGenerator
 
     private function errorSchema(): array
     {
-        $this->schemas['ValidationError'] ??= [
+        $this->schemas['Fastor.ValidationError'] ??= [
             'type' => 'object',
             'properties' => [
                 'error' => ['type' => 'string'],
+                'code' => ['type' => 'integer'],
                 'details' => ['type' => 'array', 'items' => [
                     'type' => 'object',
                     'properties' => [
@@ -346,6 +356,6 @@ class OpenApiGenerator
             ],
         ];
 
-        return ['$ref' => '#/components/schemas/ValidationError'];
+        return ['$ref' => '#/components/schemas/Fastor.ValidationError'];
     }
 }

@@ -19,6 +19,7 @@ trait HttpVerbs
      * @param int|null $status Status of a successful response, 200 by default.
      * @param list<string> $tags Groups in the documentation.
      * @param list<callable|class-string> $middleware Only for this route.
+     * @param array<int, string> $responses Other responses for the documentation: [404 => 'No such user'].
      */
     abstract public function addRoute(
         string $method,
@@ -30,6 +31,7 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self;
 
     /** @see addRoute() */
@@ -42,8 +44,9 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
-        return $this->addRoute('GET', $path, $handler, $options, $response, $status, $tags, $summary, $middleware);
+        return $this->addRoute('GET', $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
     }
 
     /** @see addRoute() */
@@ -56,8 +59,9 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
-        return $this->addRoute('POST', $path, $handler, $options, $response, $status, $tags, $summary, $middleware);
+        return $this->addRoute('POST', $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
     }
 
     /** @see addRoute() */
@@ -70,8 +74,9 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
-        return $this->addRoute('PUT', $path, $handler, $options, $response, $status, $tags, $summary, $middleware);
+        return $this->addRoute('PUT', $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
     }
 
     /** @see addRoute() */
@@ -84,8 +89,9 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
-        return $this->addRoute('PATCH', $path, $handler, $options, $response, $status, $tags, $summary, $middleware);
+        return $this->addRoute('PATCH', $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
     }
 
     /** @see addRoute() */
@@ -98,7 +104,8 @@ trait HttpVerbs
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
-        return $this->addRoute('DELETE', $path, $handler, $options, $response, $status, $tags, $summary, $middleware);
+        return $this->addRoute('DELETE', $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
     }
 }

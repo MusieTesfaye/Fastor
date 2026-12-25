@@ -16,7 +16,7 @@ use Fastor\WebSocket\Broadcast;
 use Fastor\WebSocket\Connection;
 use Fastor\WebSocket\Frame;
 
-$app = new App(workers: 2, maxMemory: (int) env('TEST_MAX_MEMORY', 256));
+$app = new App(workers: 2, maxMemory: (int) env('TEST_MAX_MEMORY', 256), idleTimeout: 2, logger: new Fastor\Logging\Logger());
 
 class Note
 {
@@ -76,13 +76,53 @@ $app->get('/cookie', fn(Response $response) => $response->cookie('a', 'b', path:
 $app->get('/leak', function () { Leak::$data[] = str_repeat('x', 100_000); return ['pid' => getmypid()]; });
 $app->get('/memory', fn() => ['pid' => getmypid(), 'bytes' => memory_get_usage()]);
 
+$app->get('/slow', function () { usleep(3_500_000); return 'slow'; });
+$app->get('/cut', function () { yield 'a'; usleep(1000); throw new Exception('x'); });
+$app->post('/raw', fn(Request $request) => count($request->json()));
+
+/** Slow to create, and must exist once per worker. */
+class Slow
+{
+    public static int $created = 0;
+}
+$app->singleton(Slow::class, function () { usleep(50_000); Slow::$created++; return new Slow(); });
+$app->get('/singleton', fn(Slow $slow) => ['pid' => getmypid(), 'created' => Slow::$created]);
+
+$login = function (Request $request, callable $next) {
+    $user = $request->query('user') ?? throw new HttpException(401, 'Who are you?');
+    $request->setAttribute('user', $user);
+    return $next($request);
+};
 $app->websocket(
     '/rooms/{room}',
-    fn(Frame $frame, string $room, Connection $connection) => ['room' => $room, 'text' => $frame->data(), 'user' => $connection->state['user']],
-    onOpen: function (Request $request, Connection $connection) {
-        usleep(20_000);
-        $connection->state['user'] = $request->query('user') ?? throw new HttpException(401, 'Who are you?');
+    function (Frame $frame, string $room, Request $request, Connection $connection, Broadcast $broadcast) {
+        $text = $frame->data();
+        if ($text === 'crash') {
+            throw new Exception('secret detail');
+        }
+        if (str_starts_with($text, 'wait')) {
+            usleep(random_int(1000, 20_000));
+            return $text;
+        }
+        if ($text === 'all') {
+            $broadcast->room($room)->emit('said', $connection->state['user']);
+            return null;
+        }
+        return ['room' => $room, 'text' => $text, 'user' => $request->getAttribute('user')];
     },
+    onOpen: function (Request $request, Connection $connection, string $room) {
+        $connection->join($room);
+        usleep(100_000);
+        if ($room === 'closed') {
+            $connection->close();
+        }
+        $connection->state['user'] = $request->getAttribute('user');
+        return 'welcome';
+    },
+    onClose: function (Connection $connection, Broadcast $broadcast, string $room) {
+        $broadcast->room($room)->emit('left', $connection->state['user']);
+    },
+    middleware: [$login],
 );
 $app->websocket('/feed', function ($frame, Broadcast $broadcast) {
     $broadcast->emit('said', $frame->data);

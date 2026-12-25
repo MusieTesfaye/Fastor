@@ -7,6 +7,7 @@ namespace Fastor;
 use Fastor\Routing\HttpVerbs;
 use FastRoute\Dispatcher;
 use FastRoute\RouteCollector;
+use FastRoute\RouteParser\Std;
 
 use function FastRoute\simpleDispatcher;
 
@@ -23,14 +24,18 @@ class Router
 
     /** @var list<array{method: string, path: string, handler: mixed, options: array, middleware: list<callable|string>}> */
     private array $routes = [];
-    /** @var list<array{path: string, message: ?callable, open: ?callable, close: ?callable}> */
+    /** @var list<array{path: string, message: ?callable, open: ?callable, close: ?callable, options: array, middleware: list<callable|string>}> */
     private array $wsRoutes = [];
+    /** @var list<array<string, string>> Regular expression of each path parameter, per route. */
+    private array $patterns = [];
+    /** @var list<array<string, string>> */
+    private array $wsPatterns = [];
     private ?Dispatcher $dispatcher = null;
     private ?Dispatcher $wsDispatcher = null;
 
     /**
      * @param list<string> $tags
-     * @param list<callable|class-string> $middleware Runs for every route of this router.
+     * @param list<callable|class-string> $middleware Runs for every route of this router, WebSockets included.
      */
     public function __construct(
         private readonly string $prefix = '',
@@ -48,8 +53,10 @@ class Router
         array $tags = [],
         ?string $summary = null,
         array $middleware = [],
+        array $responses = [],
     ): self {
         $options += array_filter([
+            'responses' => $responses,
             'response_model' => $response,
             'status' => $status,
             'tags' => $tags !== [] ? $tags : $this->tags,
@@ -68,18 +75,32 @@ class Router
     }
 
     /**
-     * What $handler returns is sent to the client, unless it is null.
+     * Handle WebSocket clients that connect to $path. Handlers take the same
+     * parameters as routes, plus Frame and Connection.
      *
-     * @param callable|null $handler Called for every message.
-     * @param callable|null $onOpen Called when a client connects. Throw to refuse it.
+     * Middleware and $onOpen run before the client is connected. Both can refuse
+     * it with an exception, which it receives as an HTTP error. Messages of a
+     * client are handled one after another.
+     *
+     * @param callable|null $handler Called for every message. What it returns is sent to the client.
+     * @param array $options Readable by middleware as the "route_options" attribute.
+     * @param list<callable|class-string> $middleware Only for this route.
      */
-    public function addWsRoute(string $path, ?callable $handler, ?callable $onOpen = null, ?callable $onClose = null): self
-    {
+    public function websocket(
+        string $path,
+        ?callable $handler = null,
+        ?callable $onOpen = null,
+        ?callable $onClose = null,
+        array $options = [],
+        array $middleware = [],
+    ): self {
         $this->wsRoutes[] = [
             'path' => self::join($this->prefix, $path),
             'message' => $handler,
             'open' => $onOpen,
             'close' => $onClose,
+            'options' => $options,
+            'middleware' => [...$this->middleware, ...$middleware],
         ];
         $this->wsDispatcher = null;
         return $this;
@@ -95,6 +116,7 @@ class Router
         }
         foreach ($router->wsRoutes as $route) {
             $route['path'] = self::join($prefix, $route['path']);
+            $route['middleware'] = [...$this->middleware, ...$route['middleware']];
             $this->wsRoutes[] = $route;
         }
 
@@ -108,7 +130,7 @@ class Router
         return $this->routes;
     }
 
-    public function getWsRoutes(): array
+    public function getWebSocketRoutes(): array
     {
         return $this->wsRoutes;
     }
@@ -139,48 +161,87 @@ class Router
     }
 
     /**
+     * Build the dispatchers. Rejects paths that conflict.
+     *
      * @internal
-     * @return array{?int, array<string, string>, list<string>} Route index, path parameters, allowed methods.
      */
-    public function match(string $method, string $path): array
+    public function boot(): void
     {
-        $this->dispatcher ??= simpleDispatcher(function (RouteCollector $collector) {
-            foreach ($this->routes as $index => $route) {
-                $collector->addRoute($route['method'], $route['path'], $index);
-            }
-        });
-
-        return self::dispatch($this->dispatcher, $method, $path);
+        [$this->dispatcher, $this->patterns] = self::compile($this->routes);
+        [$this->wsDispatcher, $this->wsPatterns] = self::compile($this->wsRoutes);
     }
 
     /**
      * @internal
-     * @return array{?int, array<string, string>, list<string>}
+     * @return array{?int, array<string, string>, list<string>, ?string} Route index, path parameters,
+     *     allowed methods, and the path to redirect to if only the trailing slash is wrong.
      */
-    public function matchWs(string $path): array
+    public function match(string $method, string $path): array
     {
-        $this->wsDispatcher ??= simpleDispatcher(function (RouteCollector $collector) {
-            foreach ($this->wsRoutes as $index => $route) {
-                $collector->addRoute('GET', $route['path'], $index);
+        $this->dispatcher ?? $this->boot();
+
+        return self::dispatch($this->dispatcher, $this->patterns, $method, $path);
+    }
+
+    /**
+     * @internal
+     * @return array{?int, array<string, string>, list<string>, ?string}
+     */
+    public function matchWebSocket(string $path): array
+    {
+        $this->wsDispatcher ?? $this->boot();
+
+        return self::dispatch($this->wsDispatcher, $this->wsPatterns, 'GET', $path);
+    }
+
+    private static function compile(array $routes): array
+    {
+        $patterns = [];
+        $dispatcher = simpleDispatcher(static function (RouteCollector $collector) use ($routes, &$patterns) {
+            foreach ($routes as $index => $route) {
+                $collector->addRoute($route['method'] ?? 'GET', $route['path'], $index);
+                $patterns[$index] = [];
+                foreach (new Std()->parse($route['path']) as $variant) {
+                    foreach (array_filter($variant, is_array(...)) as [$name, $regex]) {
+                        $patterns[$index][$name] = "~^(?:$regex)$~D";
+                    }
+                }
             }
         });
 
-        return self::dispatch($this->wsDispatcher, 'GET', $path);
+        return [$dispatcher, $patterns];
     }
 
-    private static function dispatch(Dispatcher $dispatcher, string $method, string $path): array
+    private static function dispatch(Dispatcher $dispatcher, array $patterns, string $method, string $path): array
     {
         $result = $dispatcher->dispatch($method, $path);
-        if ($result[0] === Dispatcher::NOT_FOUND && $path !== '/') {
-            // "/users" and "/users/" are the same resource.
-            $result = $dispatcher->dispatch($method, str_ends_with($path, '/') ? substr($path, 0, -1) : "$path/");
+
+        if ($result[0] === Dispatcher::FOUND) {
+            $params = $result[2];
+            foreach ($params as $name => $value) {
+                if (str_contains($value, '%')) {
+                    // The pattern was matched against "%2e%2e%2f", but the handler gets "../".
+                    $value = $params[$name] = rawurldecode($value);
+                    if (str_contains($value, "\0") || preg_match($patterns[$result[1]][$name], $value) !== 1) {
+                        return [null, [], [], null];
+                    }
+                }
+            }
+            return [$result[1], $params, [], null];
+        }
+        if ($result[0] === Dispatcher::METHOD_NOT_ALLOWED) {
+            return [null, [], $result[1], null];
         }
 
-        return match ($result[0]) {
-            Dispatcher::FOUND => [$result[1], array_map(rawurldecode(...), $result[2]), []],
-            Dispatcher::METHOD_NOT_ALLOWED => [null, [], $result[1]],
-            default => [null, [], []],
-        };
+        // Browsers take "//host" and "/\\host" for another site.
+        if ($path !== '/' && preg_match('~^/[\x00-\x20/\\\\]~', $path) !== 1) {
+            $other = str_ends_with($path, '/') ? substr($path, 0, -1) : "$path/";
+            if ($dispatcher->dispatch($method, $other)[0] === Dispatcher::FOUND) {
+                return [null, [], [], $other];
+            }
+        }
+
+        return [null, [], [], null];
     }
 
     private static function join(string $prefix, string $path): string

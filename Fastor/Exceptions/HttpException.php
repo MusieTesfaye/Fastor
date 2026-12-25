@@ -13,6 +13,9 @@ class HttpException extends \Exception
         ?\Throwable $previous = null,
         private readonly array $headers = [],
     ) {
+        if ($statusCode < 400 || $statusCode > 599) {
+            throw new \InvalidArgumentException("$statusCode is not an HTTP error status");
+        }
         parent::__construct(is_string($detail) ? $detail : 'HTTP Exception', $statusCode, $previous);
     }
 

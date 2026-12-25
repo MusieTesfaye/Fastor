@@ -38,4 +38,10 @@ enum Source
             default => false,
         };
     }
+
+    /** False for what is the same for all requests of a worker. */
+    public function needsRequest(): bool
+    {
+        return !in_array($this, [self::Service, self::Dependency, self::App, self::Broadcast, self::Fallback], true);
+    }
 }

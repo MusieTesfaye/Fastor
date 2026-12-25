@@ -22,6 +22,8 @@ class Mapper
     private array $mappers = [];
     /** @var array<class-string, list<array{\ReflectionProperty, list<Constraint>, bool}>> */
     private array $validationPlans = [];
+    /** @var array<class-string, bool> */
+    private array $exact = [];
     private readonly Hydrator $hydrator;
 
     public function __construct()
@@ -65,7 +67,7 @@ class Mapper
      */
     public function toModel(string $signature, mixed $result): mixed
     {
-        if (is_object($result) && $result::class === ltrim($signature, '\\')) {
+        if (is_object($result) && $result::class === ltrim($signature, '\\') && $this->isExact($result::class)) {
             return $result;
         }
 
@@ -77,14 +79,35 @@ class Mapper
         }
     }
 
-    /** Analyze a type ahead of the first request. */
+    /**
+     * Can an object of this class only hold what the class declares? Not when a
+     * property may hold a subclass or an array, which can have more in it.
+     */
+    private function isExact(string $className): bool
+    {
+        if (isset($this->exact[$className])) {
+            return $this->exact[$className];
+        }
+        $this->exact[$className] = false; // For classes that contain themselves.
+
+        $class = new \ReflectionClass($className);
+        $exact = !$class->implementsInterface(\JsonSerializable::class);
+        foreach ($class->getProperties(\ReflectionProperty::IS_PUBLIC) as $property) {
+            $type = $property->getType();
+            $name = $type instanceof \ReflectionNamedType ? $type->getName() : 'mixed';
+            $exact = $exact && (in_array($name, ['int', 'float', 'string', 'bool', 'true', 'false', 'null'], true)
+                || enum_exists($name)
+                || is_a($name, \DateTimeInterface::class, true)
+                || (class_exists($name) && new \ReflectionClass($name)->isFinal() && $this->isExact($name)));
+        }
+
+        return $this->exact[$className] = $exact;
+    }
+
+    /** Analyze a type and all types in it, ahead of the first request. */
     public function warmup(string $signature): void
     {
-        $class = preg_match('/^list<(.+)>$/', $signature, $match) ? $match[1] : $signature;
-        if (class_exists($class)) {
-            $this->hydrator->plan($class);
-            $this->getValidationPlan($class);
-        }
+        $this->inspect(preg_match('/^list<(.+)>$/', $signature, $match) ? $match[1] : $signature);
         try {
             $this->valinor(false)->map($signature, []);
         } catch (MappingError) {
@@ -93,6 +116,20 @@ class Mapper
             // An invalid type should stop the boot. A constructor that rejects its defaults should not.
             if (str_starts_with($e::class, 'CuyZ\\')) {
                 throw $e;
+            }
+        }
+    }
+
+    private function inspect(string $class): void
+    {
+        if (!class_exists($class) || isset($this->validationPlans[$class])) {
+            return;
+        }
+        $this->hydrator->plan($class);
+        foreach ($this->getValidationPlan($class) as [$property]) {
+            $type = $property->getType();
+            foreach ($type instanceof \ReflectionUnionType ? $type->getTypes() : [$type] as $part) {
+                $part instanceof \ReflectionNamedType && $this->inspect($part->getName());
             }
         }
     }
@@ -111,14 +148,20 @@ class Mapper
         $plan = [];
         $class = new \ReflectionClass($className);
         if (!$class->isInternal() && !$class->isEnum()) {
-            foreach ($class->getProperties() as $property) {
-                if ($property->isStatic()) {
-                    continue;
+            $this->rejectHiddenInput($class);
+            $constructor = [];
+            foreach ($class->getConstructor()?->getParameters() ?? [] as $param) {
+                $constructor[$param->getName()] = $this->constraints($param);
+            }
+
+            foreach ($this->properties($class) as $property) {
+                $constraints = $this->constraints($property);
+                // Of a promoted parameter, both have them. Otherwise add those of the parameter.
+                if ($constraints === []) {
+                    $constraints = $constructor[$property->name] ?? [];
                 }
-                $constraints = array_map(
-                    static fn(\ReflectionAttribute $attribute) => $attribute->newInstance(),
-                    $property->getAttributes(Constraint::class, \ReflectionAttribute::IS_INSTANCEOF)
-                );
+                unset($constructor[$property->name]);
+
                 $type = $property->getType();
                 $nested = !$type instanceof \ReflectionNamedType
                     || in_array($type->getName(), ['array', 'iterable', 'object', 'mixed', 'self'], true)
@@ -127,9 +170,55 @@ class Mapper
                     $plan[] = [$property, $constraints, $nested];
                 }
             }
+            if (($unused = array_keys(array_filter($constructor))) !== []) {
+                throw new \LogicException("The constraints of \$$unused[0] in $className::__construct() cannot be checked,"
+                    . ' because there is no property with that name.');
+            }
         }
 
         return $this->validationPlans[$className] = $plan;
+    }
+
+    /** @return list<Constraint> */
+    private function constraints(\ReflectionProperty|\ReflectionParameter $target): array
+    {
+        return array_map(
+            static fn(\ReflectionAttribute $attribute) => $attribute->newInstance(),
+            $target->getAttributes(Constraint::class, \ReflectionAttribute::IS_INSTANCEOF)
+        );
+    }
+
+    /** @return array<string, \ReflectionProperty> Including private ones of parent classes. */
+    private function properties(\ReflectionClass $class): array
+    {
+        $properties = [];
+        for (; $class !== false; $class = $class->getParentClass()) {
+            foreach ($class->getProperties() as $property) {
+                if (!$property->isStatic() && !$property->isVirtual()) {
+                    $properties[$property->name] ??= $property;
+                }
+            }
+        }
+
+        return $properties;
+    }
+
+    /**
+     * Without a constructor, input is written straight to the properties, the
+     * private ones too. A client could then set what the class means to protect.
+     */
+    private function rejectHiddenInput(\ReflectionClass $class): void
+    {
+        if ($class->getConstructor() !== null) {
+            return;
+        }
+        foreach ($this->properties($class) as $property) {
+            $settable = $property->isPublic() && ($property->isReadOnly() || (!$property->isPrivateSet() && !$property->isProtectedSet()));
+            if (!$settable) {
+                throw new \LogicException("{$class->name}::\${$property->name} is not public, but input would be able to set it."
+                    . " Give {$class->name} a constructor with the parameters that are input.");
+            }
+        }
     }
 
     /** @param list<array{path: string, message: string}> $errors */

@@ -52,7 +52,7 @@ class CorsMiddleware
         $allowed = $this->config['allow_origin'];
         if (is_array($allowed)) {
             // The answer differs per origin, so shared caches must not mix them up.
-            $response->header('Vary', 'Origin');
+            $response->append('Vary', 'Origin');
             $origin = $request->header('origin');
             if (!in_array($origin, $allowed, true)) {
                 return;

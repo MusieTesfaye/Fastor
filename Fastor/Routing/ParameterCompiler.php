@@ -2,31 +2,34 @@
 
 declare(strict_types=1);
 
-namespace Fastor;
+namespace Fastor\Routing;
 
+use Fastor\App;
 use Fastor\Attributes\Auth;
 use Fastor\Attributes\Body;
 use Fastor\Attributes\Cookie;
 use Fastor\Attributes\Header;
 use Fastor\Attributes\Query;
+use Fastor\Attributes\Singleton;
+use Fastor\BackgroundTasks;
+use Fastor\DependencyInjection\Container;
+use Fastor\DependencyInjection\Definition;
 use Fastor\Depends\Depends;
-use Fastor\Exceptions\ValidationException;
 use Fastor\Http\Request;
 use Fastor\Http\Response;
-use Fastor\Routing\Parameter;
-use Fastor\Routing\Source;
 use Fastor\Runtime\Engine;
 use Fastor\Validation\Constraint;
-use Fastor\Validation\Mapper;
 use Fastor\WebSocket\Broadcast;
 use Fastor\WebSocket\Connection;
 use Fastor\WebSocket\Frame;
 
 /**
- * Turns function signatures into Parameter lists once (compile*), then fills
- * them in for every request (resolve). It keeps no state of any request.
+ * Decides, once per function, where each of its parameters comes from. All
+ * reflection happens here, and all mistakes surface here, at boot.
+ *
+ * @internal
  */
-class ParameterResolver
+final class ParameterCompiler
 {
     private const array SCALARS = ['int', 'float', 'string', 'bool', 'array', 'mixed'];
     private const array SPECIAL = [
@@ -39,17 +42,7 @@ class ParameterResolver
         Frame::class => Source::Frame,
     ];
 
-    private readonly Container $container;
-
-    public function __construct(private readonly Mapper $mapper, private readonly ?App $app = null)
-    {
-        $this->container = new Container($this);
-    }
-
-    public function container(): Container
-    {
-        return $this->container;
-    }
+    public function __construct(private readonly Container $container) {}
 
     /**
      * @param list<string> $pathParams Names of the parameters in the route's path.
@@ -57,10 +50,21 @@ class ParameterResolver
      */
     public function compileHandler(\ReflectionFunctionAbstract $handler, array $pathParams, string $method): array
     {
-        return array_map(
-            fn(\ReflectionParameter $param) => $this->compile($param, $pathParams, $method),
-            $handler->getParameters()
-        );
+        $params = [];
+        $inferred = [];
+        foreach ($handler->getParameters() as $reflection) {
+            $param = $params[] = $this->compile($reflection, $pathParams, $method);
+            if ($param->source === Source::Body && $reflection->getAttributes(Body::class) === []) {
+                $inferred[] = "\${$param->name}";
+            }
+        }
+        // There is one body. Most likely the other class is a service that nobody registered.
+        if (count($inferred) > 1) {
+            throw new \LogicException(implode(' and ', $inferred) . ' would all be read from the request body.'
+                . ' Register the ones that are services with provide() or singleton(), or mark the data with #[Body].');
+        }
+
+        return $params;
     }
 
     /**
@@ -114,6 +118,14 @@ class ParameterResolver
     {
         $name = $param->getName();
         $type = $this->typeOf($param);
+        $constraints = array_map(
+            static fn(\ReflectionAttribute $attribute) => $attribute->newInstance(),
+            $param->getAttributes(Constraint::class, \ReflectionAttribute::IS_INSTANCEOF)
+        );
+        if ($constraints !== [] && $type === null) {
+            // "5" is a number or a text of one character, and only the type can tell.
+            throw new \LogicException("Parameter \$$name has constraints, so it needs a type.");
+        }
         $make = fn(Source $source, string $key = '', ?string $signature = null): Parameter => new Parameter(
             $name,
             $source,
@@ -123,10 +135,7 @@ class ParameterResolver
             $param->allowsNull() && $param->hasType(),
             $param->isDefaultValueAvailable(),
             $param->isDefaultValueAvailable() ? $param->getDefaultValue() : null,
-            array_map(
-                static fn(\ReflectionAttribute $attribute) => $attribute->newInstance(),
-                $param->getAttributes(Constraint::class, \ReflectionAttribute::IS_INSTANCEOF)
-            ),
+            $constraints,
         );
 
         foreach ($param->getAttributes() as $attribute) {
@@ -163,7 +172,7 @@ class ParameterResolver
         }
 
         if ($type !== null && !in_array($type, self::SCALARS, true) && !$this->isInputScalar($type)) {
-            return $this->compileClass($param, $type, $method, $make);
+            return $this->compileClass($param, $type, $pathParams, $method, $make);
         }
 
         // WebSocket handlers get the frame in an untyped first parameter.
@@ -174,7 +183,7 @@ class ParameterResolver
         return $make($pathParams === null ? Source::PathOrQuery : Source::Query);
     }
 
-    private function compileClass(\ReflectionParameter $param, string $type, ?string $method, \Closure $make): Parameter
+    private function compileClass(\ReflectionParameter $param, string $type, ?array $pathParams, ?string $method, \Closure $make): Parameter
     {
         if (isset(self::SPECIAL[$type])) {
             return $make(self::SPECIAL[$type]);
@@ -187,11 +196,14 @@ class ParameterResolver
                 return $make($source);
             }
         }
-        if (class_exists($type) && $this->isData($type)) {
-            // GET has no body, so its data object is read from the query string.
-            return in_array($method, ['GET', 'HEAD', 'WS', null], true)
-                ? $make(Source::QueryObject, signature: $type)
-                : $make(Source::Body, signature: $type);
+        // Data is only inferred where a body is expected, and never for dependencies:
+        // a service that nobody registered must not be filled in by the client.
+        if ($pathParams !== null && class_exists($type) && $this->isData($type)) {
+            if (in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
+                return $make(Source::Body, signature: $type);
+            }
+            throw new \LogicException("Where does \${$param->getName()} come from? Mark $type with #[Query] or #[Body] if it is"
+                . ' input, or register it with provide() or singleton() if it is a service.');
         }
 
         try {
@@ -206,195 +218,7 @@ class ParameterResolver
         return $make(Source::Service, $type);
     }
 
-    /**
-     * Fill in the parameters for a request.
-     *
-     * @param list<Parameter> $params
-     * @param bool $scoped Set to true when an argument belongs to the request.
-     */
-    public function resolve(array $params, ?Request $request, bool &$scoped = false): array
-    {
-        $args = [];
-        $errors = [];
-
-        foreach ($params as $param) {
-            switch ($param->source) {
-                case Source::Service:
-                case Source::Dependency:
-                    $value = $this->container->get($param->key, $request, $scoped);
-                    if ($value === null && $param->hasDefault) {
-                        $value = $param->default;
-                    }
-                    $args[] = $value;
-                    continue 2;
-                case Source::App:
-                    $args[] = $this->app;
-                    continue 2;
-                case Source::Fallback:
-                    $args[] = $param->default;
-                    continue 2;
-                case Source::Broadcast:
-                    $args[] = new Broadcast($this->app?->server());
-                    continue 2;
-            }
-
-            $scoped = true;
-            if ($request === null) {
-                if ($param->source === Source::Request && $param->nullable) {
-                    $args[] = null;
-                    continue;
-                }
-                throw new \LogicException("Parameter \${$param->name} is only available inside a request.");
-            }
-
-            $scope = $request->scope;
-            if (!$param->source->isInput()) {
-                $args[] = match ($param->source) {
-                    Source::Request => $request,
-                    Source::Response => $scope->response,
-                    Source::BackgroundTasks => $scope->tasks ??= new BackgroundTasks(),
-                    Source::Connection => $scope->connection,
-                    Source::Frame => $scope->frame,
-                    Source::RawRequest => $request->swoole(),
-                    Source::RawResponse => $scope->response?->swoole(),
-                    Source::RawFrame => $scope->frame?->swoole(),
-                };
-                continue;
-            }
-
-            try {
-                $args[] = $param->source === Source::Body || $param->source === Source::QueryObject
-                    ? $this->resolveObject($param, $request)
-                    : $this->resolveScalar($param, $request);
-            } catch (ValidationException $e) {
-                foreach ($e->getErrors() as $error) {
-                    $errors[] = ['in' => $param->location()] + $error;
-                }
-            }
-        }
-
-        if ($errors !== []) {
-            throw new ValidationException($errors);
-        }
-
-        return $args;
-    }
-
-    private function resolveObject(Parameter $param, Request $request): mixed
-    {
-        $isBody = $param->source === Source::Body;
-        $data = $isBody ? $request->body() : $request->query();
-
-        if ($data === [] && $isBody && !$param->isRequired() && $request->rawContent() === '') {
-            return $param->default;
-        }
-        if ($param->signature === null) {
-            $this->validate($param, $data);
-            return $data;
-        }
-
-        return $this->mapper->map($param->signature, $data, !$isBody || $request->isForm());
-    }
-
-    private function resolveScalar(Parameter $param, Request $request): mixed
-    {
-        $key = $param->key;
-        $value = match ($param->source) {
-            Source::Path => $request->scope->pathParams[$key] ?? null,
-            Source::Query => $request->query($key),
-            Source::PathOrQuery => $request->scope->pathParams[$key] ?? $request->query($key),
-            Source::Header => $request->header($key),
-            Source::Cookie => $request->cookie($key),
-        };
-
-        if ($value === null) {
-            if ($param->hasDefault) {
-                return $param->default;
-            }
-            if ($param->nullable) {
-                return null;
-            }
-            throw new ValidationException([['path' => $key, 'message' => 'This value is required']]);
-        }
-
-        $value = $this->cast($value, $param->type, $key);
-        if ($param->constraints !== []) {
-            $this->validate($param, $value);
-        }
-
-        return $value;
-    }
-
-    private function validate(Parameter $param, mixed $value): void
-    {
-        $errors = [];
-        foreach ($param->constraints as $constraint) {
-            if (($message = $constraint->validate($value, $param->key)) !== null) {
-                $errors[] = ['path' => $param->key, 'message' => $message];
-            }
-        }
-        if ($errors !== []) {
-            throw new ValidationException($errors);
-        }
-    }
-
-    /** Inputs arrive as strings, or as arrays for keys like "tags[]". */
-    private function cast(string|array $value, ?string $type, string $key): mixed
-    {
-        if ($type === null || $type === 'mixed') {
-            return $value;
-        }
-
-        if (is_array($value) !== ($type === 'array')) {
-            $result = null;
-        } else {
-            $result = match ($type) {
-                'string', 'array' => $value,
-                'int' => filter_var($value, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE),
-                'float' => filter_var($value, FILTER_VALIDATE_FLOAT, FILTER_NULL_ON_FAILURE),
-                // '' is falsy for filter_var(), but "?flag=" is not a boolean.
-                'bool' => $value === '' ? null : filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE),
-                default => enum_exists($type) ? $this->castEnum($value, $type) : $this->castDate($value),
-            };
-        }
-
-        return $result ?? throw new ValidationException([['path' => $key, 'message' => match ($type) {
-            'int' => 'Must be an integer',
-            'float' => 'Must be a number',
-            'bool' => 'Must be a boolean',
-            'array' => 'Must be a list',
-            'string' => 'Must be a string',
-            default => enum_exists($type)
-                ? 'Must be one of: ' . implode(', ', array_column($type::cases(), 'value'))
-                : 'Must be a valid date',
-        }]]);
-    }
-
-    private function castEnum(string $value, string $type): ?\BackedEnum
-    {
-        $isInt = (string) new \ReflectionEnum($type)->getBackingType() === 'int';
-        $value = $isInt ? filter_var($value, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE) : $value;
-
-        return $value === null ? null : $type::tryFrom($value);
-    }
-
-    /** Only absolute dates: "tomorrow" is not something a client should send. */
-    private function castDate(string $value): ?\DateTimeImmutable
-    {
-        if (!preg_match('/^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)?)?$/', $value)) {
-            return null;
-        }
-        try {
-            $date = new \DateTimeImmutable($value);
-        } catch (\Exception) {
-            return null;
-        }
-
-        // Reject dates that PHP would roll over, such as February 30.
-        return $date->format('Y-m-d') === substr($value, 0, 10) ? $date : null;
-    }
-
-    private function dependencyId(string|\Closure $target): string
+    public function dependencyId(string|\Closure $target): string
     {
         if (is_string($target)) {
             if ($this->container->has($target)) {
@@ -404,9 +228,9 @@ class ParameterResolver
                 $target = $target(...);
             } elseif (class_exists($target) && method_exists($target, '__invoke')) {
                 // Injecting the class itself still gives the object, so use another id.
-                $this->container->has($target) || $this->container->parameters($target);
-                $this->container->registerInvokable("$target::__invoke", $target);
-                return "$target::__invoke";
+                $id = "$target::__invoke";
+                $this->container->derive($id, new Definition(null, $target, shared: false, invoke: true));
+                return $id;
             } else {
                 $this->container->parameters($target);
                 return $target;
@@ -418,9 +242,7 @@ class ParameterResolver
         $id = $function->isAnonymous()
             ? 'closure#' . spl_object_id($target)
             : ($function->getClosureCalledClass()?->getName() ?? '') . '::' . $function->getName();
-        if (!$this->container->has($id)) {
-            $this->container->register($id, $target, shared: false);
-        }
+        $this->container->derive($id, new Definition($target, null, shared: false));
 
         return $id;
     }
@@ -432,7 +254,8 @@ class ParameterResolver
     private function isData(string $class, array $seen = []): bool
     {
         $reflection = new \ReflectionClass($class);
-        if ($reflection->isInternal() || $reflection->isEnum() || !$reflection->isInstantiable()) {
+        if ($reflection->isInternal() || $reflection->isEnum() || !$reflection->isInstantiable()
+            || $reflection->getAttributes(Singleton::class) !== []) {
             return false;
         }
 

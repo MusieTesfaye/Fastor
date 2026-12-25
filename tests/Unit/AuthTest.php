@@ -13,7 +13,7 @@ class AuthTest extends TestCase
     public function testBearer()
     {
         $app = new App();
-        $app->registerDependency('auth', new Bearer());
+        $app->provide('auth', new Bearer());
         $app->get('/me', fn(#[Auth] string $token) => ['token' => $token]);
 
         // The token of one user must never be remembered for the next one.

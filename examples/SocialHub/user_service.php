@@ -2,15 +2,16 @@
 
 use Examples\SocialHub\RegisterRequest;
 use Examples\SocialHub\UserResponse;
+use Fastor\Runtime\Pool;
 
-function registerSocialHubServices(\Fastor\App $app) {
-    // Register PDO as a singleton dependency
-    $app->registerDependency(PDO::class, function() {
-        $pdo = new PDO('sqlite::memory:');
+function registerSocialHubServices(\Fastor\App $app, string $file) {
+    // Every request borrows its own connection.
+    $pool = new Pool(function() use ($file) {
+        $pdo = new PDO("sqlite:$file");
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         
         // Initial schema
-        $pdo->exec("CREATE TABLE users (
+        $pdo->exec("CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT,
             email TEXT,
@@ -20,6 +21,7 @@ function registerSocialHubServices(\Fastor\App $app) {
         
         return $pdo;
     });
+    $app->provide(PDO::class, $pool->lease(...));
 }
 
 if (!class_exists('UserService')) {

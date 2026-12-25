@@ -4,96 +4,174 @@ declare(strict_types=1);
 
 namespace Fastor\WebSocket;
 
-use Fastor\Exceptions\HttpException;
-use Fastor\Exceptions\ValidationException;
 use Fastor\Http\Request;
-use Fastor\Logging\Logger;
-use Fastor\Router;
+use Fastor\Http\Response;
+use Fastor\Kernel;
 use Fastor\Routing\Endpoint;
-use Fastor\Runtime\Context;
+use Fastor\Runtime\Engine;
 
 /**
- * Tracks the WebSocket clients of one worker and calls their handlers.
+ * The WebSocket clients of one worker.
+ *
+ * A client is accepted during the handshake, while it is still an ordinary
+ * HTTP request: middleware, the origin check and the open handler can refuse it
+ * with an HTTP error. Only then does it appear in here. The server's own idea
+ * of who is connected is not used, because a client that sends frames early
+ * counts as connected there before anyone has accepted it.
  *
  * @internal
  */
 final class Hub
 {
-    private const int POLICY_VIOLATION = 1008;
-    private const int INTERNAL_ERROR = 1011;
+    private const int OPCODE_PING = 9;
+    private const int TOO_MANY_MESSAGES = 1008;
     private const int SERVICE_RESTART = 1012;
+    private const int MAX_QUEUED_MESSAGES = 100;
 
-    /** @var array<int, object{connection: Connection, raw: object, params: array, route: array, pending: ?list<object>}> */
+    /** @var array<int, Client> */
     private array $clients = [];
+    /** @var array<int, true> Clients that are not accepted yet. */
+    private array $handshakes = [];
+    /** @var array<string, array<int, true>> */
+    private array $rooms = [];
 
-    /** @param list<array{open: ?Endpoint, message: ?Endpoint, close: ?Endpoint}> $routes */
     public function __construct(
-        private readonly Router $router,
-        private readonly array $routes,
+        private readonly Kernel $kernel,
+        private readonly object $server,
+        private readonly int $maxQueuedBytes,
     ) {}
 
-    public function open(object $server, object $raw): void
+    public function handshake(object $raw, object $rawResponse): void
     {
         $fd = $raw->fd;
-        [$index, $params] = $this->router->matchWs($raw->server['request_uri'] ?? '/');
-        if ($index === null) {
-            $server->disconnect($fd, self::POLICY_VIOLATION, 'Not Found');
+        $key = $raw->header['sec-websocket-key'] ?? '';
+        if (strlen((string) base64_decode($key, true)) !== 16) {
+            $rawResponse->status(400);
+            $rawResponse->end();
             return;
         }
 
-        $client = $this->clients[$fd] = (object) [
-            'connection' => new Connection($server, $fd),
-            'raw' => $raw,
-            'params' => $params,
-            'route' => $this->routes[$index],
-            // Messages wait here until the open handler has accepted the client.
-            'pending' => [],
-        ];
-
+        $request = new Request($raw);
+        $connection = $request->scope->connection = new Connection($this, $this->server, $fd);
+        $request->scope->handshake = new Handshake($this, $request, $key);
+        $this->handshakes[$fd] = true;
         try {
-            $this->call($client, 'open');
-        } catch (\Throwable $e) {
-            unset($this->clients[$fd]);
-            $refused = $e instanceof HttpException || $e instanceof ValidationException;
-            $refused || $this->log($e);
-            $client->connection->close(
-                $refused ? self::POLICY_VIOLATION : self::INTERNAL_ERROR,
-                // The protocol limits a close frame to 125 bytes.
-                $refused ? mb_strcut($e->getMessage(), 0, 120) : 'Internal Error'
-            );
-            return;
+            $this->kernel->handle($request, new Response($rawResponse));
+        } finally {
+            unset($this->handshakes[$fd]);
+            if (!isset($this->clients[$fd])) {
+                $connection->detach();
+            }
         }
-
-        while ($client->pending !== []) {
-            $this->receive($client, array_shift($client->pending));
-        }
-        $client->pending = null;
     }
 
-    public function message(object $server, object $frame): void
+    public function add(Client $client): void
+    {
+        $fd = $client->connection->fd;
+        if (isset($this->handshakes[$fd])) { // Otherwise it left in the meantime.
+            unset($this->handshakes[$fd]);
+            $this->clients[$fd] = $client;
+        }
+    }
+
+    public function opened(Client $client): void
+    {
+        if (isset($this->clients[$client->connection->fd])) {
+            $client->connection->open();
+            // On its own, because the handshake is a request that has yet to finish.
+            Engine::name('Coroutine')::create(fn() => $this->work($client));
+        }
+    }
+
+    public function message(object $frame): void
     {
         $client = $this->clients[$frame->fd] ?? null;
         if ($client === null) {
-            // The worker was replaced since this client connected. It has to reconnect.
-            if ($server->isEstablished($frame->fd)) {
-                $server->disconnect($frame->fd, self::SERVICE_RESTART, 'Service Restart');
+            // Either a client that does not wait to be accepted, or one that
+            // was connected to the process that this worker replaced.
+            if (isset($this->handshakes[$frame->fd])) {
+                unset($this->handshakes[$frame->fd]);
+                $this->server->close($frame->fd);
+            } elseif ($this->server->isEstablished($frame->fd)) {
+                $this->server->disconnect($frame->fd, self::SERVICE_RESTART, 'Service Restart');
             }
-        } elseif ($client->pending !== null) {
-            $client->pending[] = $frame;
-        } else {
-            $this->receive($client, $frame);
+            return;
+        }
+
+        if ($client->gone) {
+            return;
+        }
+        $client->queue[] = $frame;
+        $client->queuedBytes += strlen($frame->data);
+        if (count($client->queue) > self::MAX_QUEUED_MESSAGES || $client->queuedBytes > $this->maxQueuedBytes) {
+            $client->queue = [];
+            $client->gone = true;
+            $client->connection->close(self::TOO_MANY_MESSAGES, 'Too many messages');
+            return;
+        }
+        if (!$client->busy) {
+            $this->work($client);
         }
     }
 
     public function close(int $fd): void
     {
+        unset($this->handshakes[$fd]);
         $client = $this->clients[$fd] ?? null;
+        if ($client === null) {
+            return;
+        }
         unset($this->clients[$fd]);
-        if ($client !== null) {
-            try {
-                $this->call($client, 'close');
-            } catch (\Throwable $e) {
-                $this->log($e);
+        $client->gone = true;
+        $client->queue = [];
+        $client->connection->detach();
+        if ($client->route->close !== null) {
+            $this->call($client, $client->route->close);
+        }
+    }
+
+    public function join(int $fd, string $room): void
+    {
+        $this->rooms[$room][$fd] = true;
+    }
+
+    public function leave(int $fd, string $room): void
+    {
+        unset($this->rooms[$room][$fd]);
+        if (($this->rooms[$room] ?? null) === []) {
+            unset($this->rooms[$room]);
+        }
+    }
+
+    /**
+     * Deliver to the clients of this worker, and have the other workers do the same.
+     *
+     * @param list<int>|null $only
+     * @param list<int> $except
+     */
+    public function broadcast(string $payload, ?string $room, ?array $only = null, array $except = []): void
+    {
+        $message = serialize([$payload, $room, $only, $except]);
+        for ($worker = 0; $worker < $this->server->setting['worker_num']; $worker++) {
+            if ($worker !== $this->server->worker_id) {
+                $this->server->sendMessage($message, $worker);
+            }
+        }
+        $this->deliver($payload, $room, $only, $except);
+    }
+
+    /** A broadcast from another worker. */
+    public function relay(string $message): void
+    {
+        $this->deliver(...unserialize($message, ['allowed_classes' => false]));
+    }
+
+    /** Clients answer a ping, so the idle timeout only closes those that are gone. */
+    public function ping(): void
+    {
+        foreach (array_keys($this->clients) as $fd) {
+            if ($this->server->isEstablished($fd)) {
+                $this->server->push($fd, '', self::OPCODE_PING);
             }
         }
     }
@@ -104,59 +182,48 @@ final class Hub
             $client->connection->close(self::SERVICE_RESTART, 'Service Restart');
         }
         $this->clients = [];
+        $this->rooms = [];
     }
 
-    private function receive(object $client, object $frame): void
+    private function deliver(string $payload, ?string $room, ?array $only, array $except): void
     {
+        $members = $room === null ? $this->clients : $this->rooms[$room] ?? [];
+        if ($only !== null) {
+            $members = array_intersect_key($members, array_flip($only));
+        }
+        foreach (array_diff_key($members, array_flip($except)) as $fd => $_) {
+            // Members of a room that are not accepted yet are not in $clients.
+            if (isset($this->clients[$fd]) && $this->server->isEstablished($fd)) {
+                $this->server->push($fd, $payload);
+            }
+        }
+    }
+
+    /** Handle the messages of a client one after another, in the order it sent them. */
+    private function work(Client $client): void
+    {
+        $client->busy = true;
         try {
-            $this->call($client, 'message', new Frame($frame));
-        } catch (HttpException $e) {
-            $client->connection->send(['error' => $e->getMessage(), 'code' => $e->getCode()]);
-        } catch (ValidationException $e) {
-            $client->connection->send(['error' => 'Validation Failed', 'details' => $e->getErrors()]);
-        } catch (\Throwable $e) {
-            $this->log($e);
+            while (!$client->gone && ($frame = array_shift($client->queue)) !== null) {
+                $client->queuedBytes -= strlen($frame->data);
+                if ($client->route->message !== null) {
+                    $this->call($client, $client->route->message, new Frame($frame));
+                }
+            }
+        } finally {
+            $client->busy = false;
         }
     }
 
-    private function call(object $client, string $event, ?Frame $frame = null): void
+    private function call(Client $client, Endpoint $endpoint, ?Frame $frame = null): void
     {
-        $endpoint = $client->route[$event];
-        if ($endpoint === null) {
-            return;
-        }
-
         // Each message gets its own scope: dependencies must not outlive it.
         $request = new Request($client->raw);
-        $scope = $request->scope;
-        $scope->pathParams = $client->params;
-        $scope->connection = $client->connection;
-        $scope->frame = $frame;
-        Context::set($request);
+        $request->attributes = $client->attributes;
+        $request->scope->pathParams = $client->pathParams;
+        $request->scope->connection = $client->connection;
+        $request->scope->frame = $frame;
 
-        try {
-            $result = $endpoint->call($request);
-            if ($result instanceof \Generator) {
-                foreach ($result as $item) {
-                    $client->connection->send($item);
-                }
-            } elseif ($result !== null) {
-                $client->connection->send($result);
-            }
-        } catch (\Throwable $e) {
-            $scope->error = $e;
-            throw $e;
-        } finally {
-            $failure = $scope->close();
-            $scope->tasks?->run();
-            $scope->tasks = null;
-            Context::set(null);
-            $failure === null || $this->log($failure);
-        }
-    }
-
-    private function log(\Throwable $e): void
-    {
-        Logger::error('WebSocket handler failed: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
+        $this->kernel->handleMessage($request, $endpoint);
     }
 }

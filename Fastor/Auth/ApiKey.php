@@ -28,6 +28,7 @@ class ApiKey implements SecurityScheme
 
     public function securityScheme(): array
     {
-        return ['ApiKeyAuth' => ['type' => 'apiKey', 'in' => $this->in, 'name' => $this->name]];
+        // Named after the key: an API can have several.
+        return [preg_replace('/[^\w.-]/', '_', "ApiKey_{$this->in}_{$this->name}") => ['type' => 'apiKey', 'in' => $this->in, 'name' => $this->name]];
     }
 }

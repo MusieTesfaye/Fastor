@@ -29,7 +29,7 @@ $app->run();
 ```
 
 ```bash
-php main.php
+vendor/bin/fastor dev
 ```
 
 Open [localhost:8000/docs](http://localhost:8000/docs) for the generated documentation.
@@ -49,9 +49,12 @@ php vendor/bin/fastor init     # writes a main.php to start from
 
 The framework stays in `vendor/`. Your project is `main.php` and whatever you add to it.
 
-`php main.php` starts the server. `vendor/bin/fastor run [file]` does the same and takes
-`--host`, `--port`, `--workers` and `--env`. The defaults come from `FASTOR_HOST`, `PORT`,
-`FASTOR_WORKERS` and `FASTOR_ENV`, which can also be in a `.env` file.
+`fastor dev` is for development: it serves `/docs`, shows exception messages, and only listens on
+this computer. `php main.php` and `fastor run [file]` start the server for production, on all
+interfaces and without the documentation (`new App(docs: true)` turns it on).
+
+Both commands take `--host`, `--port`, `--workers` and `--env`. The defaults come from `FASTOR_HOST`,
+`PORT`, `FASTOR_WORKERS` and `FASTOR_ENV`, which can also be in a `.env` file next to `main.php`.
 
 For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
 
@@ -61,7 +64,8 @@ For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
 |---|---|
 | name matches `{name}` in the path | path |
 | scalar, `array`, backed enum, `DateTimeImmutable` | query string (`?tags[]=a&tags[]=b` for arrays) |
-| class with public properties | JSON or form body; the query string for GET |
+| class with public properties, on POST, PUT and PATCH | JSON or form body, for one parameter |
+| class marked `#[Query]` or `#[Body]` | query string, or body with any method |
 | `#[Query]`, `#[Header]`, `#[Cookie]`, `#[Body]` | what it says; `$userAgent` reads `user-agent` |
 | `#[Body(listOf: Item::class)] array $items` | JSON list of objects |
 | any other class, `#[Depends(...)]` | dependency injection |
@@ -70,8 +74,14 @@ For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
 Invalid input gets a 422 that lists every problem:
 
 ```json
-{"error": "Validation Failed", "details": [{"in": "body", "path": "age", "message": "Must be between 18 and 99"}]}
+{"error": "Validation Failed", "code": 422, "details": [{"in": "body", "path": "age", "message": "Must be between 18 and 99"}]}
 ```
+
+Where the source of a parameter is not clear, the server does not start, and the message says what
+to add. An unregistered service is never filled in from the request.
+
+A JSON body needs `Content-Type: application/json`. Input classes must not have private properties
+unless they have a constructor, because input would be able to set them.
 
 Constraints are `Email`, `Min`, `Max`, `Range` and `Pattern`. They work on properties, also of
 nested objects, and on parameters: `#[Range(1, 100)] int $limit = 20`. Implement
@@ -89,16 +99,22 @@ $app->get('/users', fn(Users $users) => $users->all(), response: 'list<App\UserO
 
 Return a `Response` for anything else (`html`, `text`, `file`, `redirect`, `cookie`, `stream`), or
 `yield` strings to stream them. `abort(404, 'Not Found')` stops with an error, and
-`$app->exceptionHandler(MyException::class, fn($e) => ...)` handles your own exceptions.
+`$app->exceptionHandler(MyException::class, fn($e) => ...)` handles your own exceptions, with status
+500 unless you set another.
+
+When a client chooses which file to send, always pass the directory: `$response->file($name, root: $dir)`.
 
 ## Dependencies
 
-Classes are created automatically. Register what needs setting up:
+Classes are created automatically, once per request. Register what needs setting up:
 
 ```php
-$app->singleton(Mailer::class, fn() => new Mailer(env('SMTP_URL')));       // once per worker
 $app->provide(Tenant::class, fn(Request $r) => Tenant::of($r->header('host'))); // once per request
+$app->singleton(Mailer::class, fn() => new Mailer(env('SMTP_URL')));       // once per worker
 ```
+
+Only `singleton()` and the attribute `#[Singleton]` share an object between requests, and such an
+object cannot use anything that belongs to one request.
 
 Any function can be a dependency, with parameters like a route's:
 
@@ -144,6 +160,9 @@ $app->provide(Transaction::class, function (PDO $db) {
 });
 ```
 
+A connection that fails its check after an exception or a long pause is replaced. PDO connections
+are checked with `SELECT 1`. For others, pass `check: fn(Redis $redis) => (bool) $redis->ping()`.
+
 ## Routers and middleware
 
 ```php
@@ -151,12 +170,15 @@ $users = new Router(prefix: '/users', tags: ['users'], middleware: [new RequireL
 $users->get('/{id:\d+}', [UserController::class, 'show']);
 $app->include($users, '/v1');
 
+// Middleware also runs for WebSockets, before they are connected.
 $app->addMiddleware(new CorsMiddleware(['allow_origin' => ['https://example.com']]));
 $app->addMiddleware(function (Request $request, callable $next) {
     $response = $next($request); // Always a Response, also after an error.
     return $response->header('X-Request-Id', $request->id());
 });
 ```
+
+Each route has one path: with or without a slash at the end, the other one redirects to it.
 
 ## Background tasks
 
@@ -167,7 +189,7 @@ $app->post('/orders', function (Order $order, BackgroundTasks $tasks) {
 });
 ```
 
-Dependencies that `yield` are released by then, so a task should not use a pooled connection
+Tasks are dropped when the request fails. Dependencies that `yield` are released by then, so a task should not use a pooled connection
 of the request. Call `$pool->use(fn(PDO $db) => ...)` inside the task.
 
 ## WebSockets
@@ -175,23 +197,32 @@ of the request. Call `$pool->use(fn(PDO $db) => ...)` inside the task.
 ```php
 $app->websocket('/rooms/{room}',
     function (Frame $frame, string $room, Connection $client, Broadcast $broadcast) {
-        $broadcast->emit('message', ['room' => $room, 'text' => $frame->data()]);
+        $broadcast->room($room)->emit('message', ['from' => $client->state['user'], 'text' => $frame->data()]);
         return 'sent'; // Goes to this client.
     },
-    onOpen: function (Request $request, Connection $client) {
+    onOpen: function (Request $request, Connection $client, string $room) {
         $client->state['user'] = $request->query('user') ?? abort(401);
+        $client->join($room);
     },
 );
 ```
+
+- Middleware and `onOpen` run during the handshake. A client that they refuse gets an HTTP error
+  and is never connected.
+- Browsers may only connect from a page on the same host. Allow others with
+  `new App(webSocketOrigins: ['https://example.com'])`.
+- `$broadcast->room($room)` reaches the members of a room on all workers of this server, and
+  `$broadcast->all()` reaches everyone. Several servers need something like Redis in between.
+- Messages of one client are handled in order. One that sends faster than that is disconnected.
 
 ## Memory
 
 Workers live for a long time, so anything that stays behind adds up. Fastor:
 
 - frees everything about a request when it ends, without waiting for the garbage collector;
-- makes an autowired class per-request when it uses something per-request, so that a shared
-  object cannot keep a user's data;
+- shares nothing between requests that you did not declare as a singleton;
 - refuses singletons that depend on a request;
+- refuses bodies above 2 MB, and JSON that would take up far more memory than its size;
 - replaces a worker that keeps using more than 256 MB (`new App(maxMemory: 512)`), after its
   requests are done and without dropping HTTP connections. WebSocket clients of that worker
   are disconnected with code 1012 and have to reconnect.
@@ -200,19 +231,42 @@ What remains yours: do not collect data in static properties, globals or singlet
 
 ## Testing
 
-`Fastor\Testing\TestCase` sends requests to the app without a server or extension:
+`TestClient` loads your `main.php` and sends requests to the app, without a server or extension:
 
 ```php
-$this->json('POST', '/signup', ['email' => 'a@b.co', 'age' => 30])->assertStatus(201);
+use Fastor\Testing\TestClient;
+
+$client = TestClient::load(__DIR__ . '/../main.php');
+$client->app->override(current_user(...), fn() => new User('ann'));
+
+$client->json('POST', '/signup', ['email' => 'a@b.co', 'age' => 30])->assertStatus(201);
 ```
 
-Replace a dependency with `$app->setDependency(Mailer::class, $fake)`.
+`resetOverrides()` brings the original dependencies back.
+
+## Logging
+
+Fastor writes JSON lines to stdout. Pass any PSR-3 logger to replace that: `new App(logger: $monolog)`.
+Handlers and services get it as `Psr\Log\LoggerInterface`. `accessLog: false` turns off the line per
+request. Errors are always logged, without the arguments of the functions in the trace.
 
 ## Upgrading from 0.1
 
 - PHP 8.5 or 8.6 is required.
-- `registerDependency()` creates the dependency for every request when the factory takes a
-  parameter or yields. Before, the first result was reused for everyone, including auth tokens.
+- `registerDependency()` and `getDependency()` are gone. Use `provide()` for something per request
+  or `singleton()` for something shared, and `resolve()`. Before, the first result was reused for
+  everyone, including auth tokens.
+- Autowired classes are created per request. Mark shared ones with `#[Singleton]`.
+- Classes in GET and WebSocket handlers need `#[Query]`, `#[Body]` or a registration.
+- `/docs` is only there in development, or with `docs: true`.
+- WebSocket middleware runs, other origins are refused, and refused clients get an HTTP error.
+- JSON bodies need a JSON content type. Cookies are `HttpOnly` and `SameSite=Lax` by default.
+- `/users/` redirects to `/users`, and `%2F` in a path parameter does not match `{name}`. Use `{name:.+}`.
+- The cache is gone: `useFileCache()`, `useRedisCache()` and `cache()`. Register the PSR-16 cache you
+  like with `singleton()`. The Redis one shared a connection between requests, which crashed workers.
+- `enableDebug()` and `disableLogging()` are the options `debug:` and `accessLog:`. `Logger` has no
+  static methods any more. `mount()`, `configure()`, `disableHttp()` and `disableWs()` are gone;
+  pass server settings with `settings:`.
 - Fields that a class does not have are ignored instead of rejected.
 - The response is sent after all middleware, so middleware can change it.
 - `#[Response]` and `response:` convert what a handler returns. A return type only documents it.

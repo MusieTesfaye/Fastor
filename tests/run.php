@@ -20,8 +20,8 @@ $tests = [
     \Tests\Unit\AuthTest::class,
     \Tests\Unit\HydratorTest::class,
     \Tests\Unit\DependencyTest::class,
-    \Tests\Unit\CacheTest::class,
-    
+    \Tests\Unit\ReviewTest::class,
+
     // Integration Tests
     \Tests\Integration\AppFlowTest::class,
     \Tests\Integration\HttpFeaturesTest::class,
@@ -33,18 +33,21 @@ $tests = [
 foreach (glob(__DIR__ . '/Unit/*.php') as $filename) require_once $filename;
 foreach (glob(__DIR__ . '/Integration/*.php') as $filename) require_once $filename;
 
-\Fastor\Logging\Logger::disable();
 
 $failCount = 0;
 foreach ($tests as $testClass) {
     try {
         echo "Running " . (new \ReflectionClass($testClass))->getShortName() . "... ";
         \Fastor\App::resetInstance();
+        // Leave out what the apps log.
+        ob_start(fn($out) => preg_replace('/^.*\{"timestamp".*\n/m', '', $out));
         (new $testClass())->run();
     } catch (\Throwable $e) {
         echo "FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";
         echo "  at {$e->getTrace()[0]["file"]}:{$e->getTrace()[0]["line"]}\n";
         $failCount++;
+    } finally {
+        ob_end_flush();
     }
 }
 

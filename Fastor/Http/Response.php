@@ -64,6 +64,7 @@ class Response
         return $this->status($code)->header('Location', $url)->end();
     }
 
+    /** Not readable by scripts or sent by other sites, unless you say so. Use $secure with HTTPS. */
     public function cookie(
         string $name,
         string $value = '',
@@ -71,21 +72,32 @@ class Response
         string $path = '/',
         string $domain = '',
         bool $secure = false,
-        bool $httponly = false,
-        string $samesite = ''
+        bool $httponly = true,
+        string $samesite = 'Lax'
     ): self {
         $this->cookies[] = [$name, $value, $expire, $path, $domain, $secure, $httponly, $samesite];
         return $this;
     }
 
-    public function file(string $path, ?string $contentType = null): self
+    /**
+     * @param string|null $root Only send files inside this directory. Always use it when a client chooses the path.
+     */
+    public function file(string $path, ?string $contentType = null, ?string $root = null): self
     {
+        if ($root !== null) {
+            $root = realpath($root);
+            $path = str_contains($path, "\0") ? false : realpath("$root/$path");
+            if ($root === false || $path === false || !str_starts_with($path, $root . DIRECTORY_SEPARATOR)) {
+                return $this->status(404)->text('File not found');
+            }
+        }
         if (!is_file($path)) {
             return $this->status(404)->text('File not found');
         }
         $this->clearBody();
         $this->file = $path;
         $this->hasBody = true;
+        unset($this->headers['Content-Type']);
         if ($contentType !== null) {
             $this->header('Content-Type', $contentType);
         }
@@ -128,6 +140,36 @@ class Response
     public function swoole(): object
     {
         return $this->raw;
+    }
+
+    /** Add a value to a header that lists several, such as Vary. */
+    public function append(string $key, string $value): self
+    {
+        $current = $this->getHeader($key);
+        $values = $current === null ? [] : array_map(trim(...), explode(',', $current));
+
+        return in_array($value, $values, true) ? $this : $this->header($key, implode(', ', [...$values, $value]));
+    }
+
+    /**
+     * Forget everything, for a response to an error instead.
+     *
+     * @internal
+     */
+    public function reset(): self
+    {
+        $this->clearBody();
+        $this->status = null;
+        $this->hasBody = false;
+        $this->headers = [];
+        $this->cookies = [];
+        return $this;
+    }
+
+    /** @internal */
+    public function isSent(): bool
+    {
+        return $this->sent;
     }
 
     /** @internal */
@@ -180,6 +222,10 @@ class Response
                     }
                 }
                 $this->raw->end();
+            } catch (\Throwable $e) {
+                // Drop the connection, so that the client notices that the rest is missing.
+                $this->raw->close();
+                throw $e;
             } finally {
                 $this->stream = null;
             }

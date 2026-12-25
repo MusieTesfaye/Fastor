@@ -15,82 +15,96 @@ use Fastor\Exceptions\HttpException;
  *     $pool = new Pool(fn() => new PDO($dsn, $user, $password), size: 16);
  *     $app->provide(PDO::class, $pool->lease(...));
  *
+ * A connection is only kept when it is known to work: after an exception, or
+ * when it was idle for long, it has to pass the check first.
+ *
  * @template T of object
  */
 final class Pool
 {
-    private ?object $channel = null;
-    /** @var list<T> Idle connections when there is no coroutine to wait in. */
+    /** Tells a coroutine when it may have a connection. Holds one entry per free slot. */
+    private ?object $slots = null;
+    /** @var list<T> Connections nobody uses, the last used one at the end. */
     private array $idle = [];
-    private int $created = 0;
+    /** @var \WeakMap<T, object{created: float, used: float}> */
+    private \WeakMap $times;
 
     /**
      * @param \Closure(): T $factory
      * @param int $size Maximum number of open connections per worker.
      * @param float $timeout Seconds to wait for a free connection before a 503.
-     * @param (\Closure(T): void)|null $reset Cleans a connection before reuse. Throw to discard it.
+     * @param (\Closure(T): bool)|null $check Does the connection still work? Default: "SELECT 1" for PDO, otherwise no.
+     * @param (\Closure(T): void)|null $reset Cleans a connection after use. Default: rolls back an open PDO transaction.
+     * @param float $maxLifetime Seconds after which a connection is replaced.
+     * @param float $checkAfter Seconds of idle time after which a connection is checked before use.
      */
     public function __construct(
         private readonly \Closure $factory,
         private readonly int $size = 10,
         private readonly float $timeout = 3.0,
+        private readonly ?\Closure $check = null,
         private readonly ?\Closure $reset = null,
+        private readonly float $maxLifetime = 1800.0,
+        private readonly float $checkAfter = 30.0,
     ) {
         if ($size < 1) {
             throw new \InvalidArgumentException('Pool size must be at least 1');
         }
+        $this->times = new \WeakMap();
     }
 
-    /** @return T */
+    /**
+     * Borrow a connection. Prefer lease() or use(), which cannot forget to return it.
+     *
+     * @return T
+     */
     public function get(): object
     {
-        if (Engine::coroutineId() < 0) {
-            return array_pop($this->idle) ?? $this->create();
-        }
+        $this->acquire();
+        try {
+            while (($connection = array_pop($this->idle)) !== null) {
+                $times = $this->times[$connection];
+                $now = microtime(true);
+                if ($now - $times->created < $this->maxLifetime
+                    && ($now - $times->used < $this->checkAfter || $this->works($connection))) {
+                    return $connection;
+                }
+                unset($connection);
+            }
 
-        $this->channel ??= Engine::createChannel($this->size);
-        if ($this->channel->isEmpty() && $this->created < $this->size) {
-            $this->created++;
-            return $this->create();
-        }
+            $connection = ($this->factory)();
+            $this->times[$connection] = (object) ['created' => microtime(true), 'used' => 0.0];
 
-        $connection = $this->channel->pop($this->timeout);
-        if ($connection === false) {
-            throw new HttpException(503, 'No connection available');
+            return $connection;
+        } catch (\Throwable $e) {
+            $this->release();
+            throw $e;
         }
-
-        // null is the slot of a discarded connection, handed over to be filled again.
-        return $connection ?? $this->create();
     }
 
-    /** @param T $connection */
-    public function put(object $connection): void
+    /**
+     * @param T $connection
+     * @param bool $suspect Something went wrong while it was used, so check it.
+     */
+    public function put(object $connection, bool $suspect = false): void
     {
+        if (!isset($this->times[$connection])) {
+            throw new \LogicException('This connection does not come from this pool');
+        }
         try {
             if ($this->reset !== null) {
                 ($this->reset)($connection);
             } elseif ($connection instanceof \PDO && $connection->inTransaction()) {
                 $connection->rollBack();
             }
+            if (!$suspect || $this->works($connection)) {
+                $this->times[$connection]->used = microtime(true);
+                $this->idle[] = $connection;
+            }
         } catch (\Throwable) {
-            $this->discard();
-            return;
-        }
-
-        if ($this->channel === null) {
-            $this->idle[] = $connection;
-        } else {
-            $this->channel->push($connection);
-        }
-    }
-
-    /** Give up the slot of a connection that is broken and will not be put back. */
-    public function discard(): void
-    {
-        if ($this->channel !== null && $this->channel->stats()['consumer_num'] > 0) {
-            $this->channel->push(null);
-        } else {
-            $this->created = max(0, $this->created - 1);
+            // Not usable any more. The next request opens a new one.
+        } finally {
+            $this->release();
         }
     }
 
@@ -98,10 +112,12 @@ final class Pool
     public function lease(): \Generator
     {
         $connection = $this->get();
+        $suspect = true;
         try {
             yield $connection;
+            $suspect = false;
         } finally {
-            $this->put($connection);
+            $this->put($connection, $suspect);
         }
     }
 
@@ -113,20 +129,55 @@ final class Pool
     public function use(callable $callback): mixed
     {
         $connection = $this->get();
+        $suspect = true;
         try {
-            return $callback($connection);
+            $result = $callback($connection);
+            $suspect = false;
+            return $result;
         } finally {
-            $this->put($connection);
+            $this->put($connection, $suspect);
         }
     }
 
-    private function create(): object
+    /** Close all connections that are not in use. */
+    public function clear(): void
+    {
+        $this->idle = [];
+    }
+
+    private function works(object $connection): bool
     {
         try {
-            return ($this->factory)();
-        } catch (\Throwable $e) {
-            $this->discard();
-            throw $e;
+            return match (true) {
+                $this->check !== null => ($this->check)($connection),
+                $connection instanceof \PDO => $connection->query('SELECT 1') !== false,
+                default => false,
+            };
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private function acquire(): void
+    {
+        if (Engine::coroutineId() < 0) {
+            return; // Without coroutines nobody competes for connections.
+        }
+        if ($this->slots === null) {
+            $this->slots = Engine::createChannel($this->size);
+            for ($i = 0; $i < $this->size; $i++) {
+                $this->slots->push(true);
+            }
+        }
+        if ($this->slots->pop($this->timeout) === false) {
+            throw new HttpException(503, 'No connection available');
+        }
+    }
+
+    private function release(): void
+    {
+        if ($this->slots !== null && !$this->slots->isFull()) {
+            $this->slots->push(true);
         }
     }
 }

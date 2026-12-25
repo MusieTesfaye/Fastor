@@ -38,18 +38,19 @@ use Fastor\Console\ErrorRenderer;
             $app->run();
 
             PHP);
-        echo "Created main.php. Start it with: php main.php\n";
+        echo "Created main.php. Start it with: vendor/bin/fastor dev\n";
         return;
     }
 
-    if ($command !== 'run' && $command !== 'start') {
+    if (!in_array($command, ['run', 'start', 'dev'], true)) {
         echo <<<'TXT'
             Usage:
               fastor init                    Create a main.php to start from
+              fastor dev [file] [options]    Start the server for development: with /docs, error messages, and only for this computer
               fastor run [file] [options]    Start the server (default file: main.php or app.php)
 
-            Options of run:
-              --host <host>        Default: FASTOR_HOST or 0.0.0.0
+            Options:
+              --host <host>        Default: FASTOR_HOST, or 0.0.0.0 (127.0.0.1 in development)
               --port <port>        Default: PORT or 8000
               --workers <count>    Default: FASTOR_WORKERS or one per CPU core
               --env <env>          Default: FASTOR_ENV or production
@@ -59,6 +60,9 @@ use Fastor\Console\ErrorRenderer;
     }
 
     // The app reads its defaults from the environment.
+    if ($command === 'dev') {
+        array_unshift($args, '--env', 'development');
+    }
     $variables = ['--host' => 'FASTOR_HOST', '--port' => 'PORT', '--workers' => 'FASTOR_WORKERS', '--env' => 'FASTOR_ENV'];
     $file = null;
     while (($arg = array_shift($args)) !== null) {
@@ -84,6 +88,8 @@ use Fastor\Console\ErrorRenderer;
         exit(1);
     }
 
+    // The app looks for .env next to it.
+    $_SERVER['SCRIPT_FILENAME'] = realpath($file);
     try {
         (static fn() => require func_get_arg(0))(realpath($file));
 

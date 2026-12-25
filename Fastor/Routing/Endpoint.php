@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Fastor\Routing;
 
 use Fastor\Attributes\Response as ResponseModel;
+use Fastor\DependencyInjection\Container;
 use Fastor\Http\Request;
-use Fastor\ParameterResolver;
 use Fastor\Validation\Mapper;
 use FastRoute\RouteParser\Std;
 
@@ -30,7 +30,9 @@ final class Endpoint
         public readonly string $path,
         mixed $handler,
         public readonly array $options,
+        ParameterCompiler $compiler,
         private readonly ParameterResolver $resolver,
+        private readonly Container $container,
         private readonly Mapper $mapper,
     ) {
         if (is_string($handler) && str_contains($handler, '@')) {
@@ -42,7 +44,7 @@ final class Endpoint
             $this->reflection = new \ReflectionMethod($handler[0], $handler[1]);
             $this->controller = $handler[0];
             $this->target = $this->reflection->getName();
-            $resolver->container()->has($handler[0]) || $resolver->container()->parameters($handler[0]);
+            $container->checkOne($handler[0]);
         } elseif (is_callable($handler)) {
             $this->target = $handler(...);
             $this->reflection = new \ReflectionFunction($this->target);
@@ -52,7 +54,7 @@ final class Endpoint
         }
 
         try {
-            $this->params = $resolver->compileHandler($this->reflection, self::pathParams($path), $method);
+            $this->params = $compiler->compileHandler($this->reflection, self::pathParams($path), $method);
         } catch (\LogicException $e) {
             throw new \LogicException("$method $path: " . $e->getMessage(), 0, $e);
         }
@@ -81,7 +83,7 @@ final class Endpoint
         $args = $this->resolver->resolve($this->params, $request);
         $result = $this->controller === null
             ? ($this->target)(...$args)
-            : $this->resolver->container()->get($this->controller, $request)->{$this->target}(...$args);
+            : $this->container->get($this->controller, $request)->{$this->target}(...$args);
 
         if ($result instanceof \Fastor\Http\Response || $request->scope->response === null) {
             return $result;

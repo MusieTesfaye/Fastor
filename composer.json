@@ -1,7 +1,6 @@
 {
     "name": "fastor/fastor",
     "description": "Fast, typed, coroutine-based PHP framework inspired by FastAPI.",
-    "version": "0.2.0",
     "type": "library",
     "license": "MIT",
     "authors": [
@@ -24,8 +23,7 @@
         "ext-mbstring": "*",
         "cuyz/valinor": "^2.8",
         "nikic/fast-route": "^1.4",
-        "psr/simple-cache": "^3.0",
-        "symfony/cache": "^8.1",
+        "psr/log": "^3.0",
         "vlucas/phpdotenv": "^5.8"
     },
     "suggest": {

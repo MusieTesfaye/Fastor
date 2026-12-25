@@ -13,6 +13,8 @@ final class RawResponse
     /** @var array<string, array> */
     public array $cookies = [];
     public string $content = '';
+    /** True when the connection was dropped before the response was complete. */
+    public bool $aborted = false;
 
     public function status(int $code): bool
     {
@@ -47,6 +49,12 @@ final class RawResponse
     public function sendfile(string $path): bool
     {
         $this->content = (string) file_get_contents($path);
+        return true;
+    }
+
+    public function close(): bool
+    {
+        $this->aborted = true;
         return true;
     }
 }

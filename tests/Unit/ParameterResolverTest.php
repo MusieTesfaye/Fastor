@@ -58,7 +58,7 @@ class ParameterResolverTest extends TestCase
     public function testObjects()
     {
         $app = new App();
-        $app->get('/list', fn(Page $page) => $page);
+        $app->get('/list', fn(#[Query] Page $page) => $page);
         $app->post('/items', fn(Item $item) => $item, status: 201);
         $app->post('/bulk', fn(#[Body(listOf: Item::class)] array $items) => ['count' => count($items), 'first' => $items[0]->name]);
         $app->post('/raw', fn(#[Body] array $data) => $data);

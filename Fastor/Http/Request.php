@@ -85,6 +85,7 @@ class Request
         return $this->raw->files ?? [];
     }
 
+    /** The body decoded as JSON, whatever its content type says. */
     public function json(): array
     {
         if ($this->json === null) {
@@ -92,11 +93,7 @@ class Request
             if ($raw === '') {
                 return [];
             }
-            try {
-                $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
-            } catch (\JsonException $e) {
-                throw new HttpException(400, 'Invalid JSON payload: ' . $e->getMessage());
-            }
+            $decoded = Json::decode($raw);
             if ($decoded !== null && !is_array($decoded)) {
                 throw new HttpException(400, 'Invalid JSON payload: expected an object or an array');
             }
@@ -111,10 +108,22 @@ class Request
         return !empty($this->raw->post) && !str_contains((string) $this->header('content-type', ''), 'json');
     }
 
-    /** The decoded body: form fields or JSON. */
+    /**
+     * The decoded body: form fields or JSON.
+     *
+     * JSON has to be declared as such. Browsers let any website send other
+     * content types here, along with the cookies of the user.
+     */
     public function body(): array
     {
-        return $this->isForm() ? $this->raw->post : $this->json();
+        if ($this->isForm()) {
+            return $this->raw->post;
+        }
+        if ($this->rawContent() !== '' && preg_match('~^application/([\w.-]+\+)?json\s*(;|$)~i', (string) $this->header('content-type')) !== 1) {
+            throw new HttpException(415, 'Send the body as application/json');
+        }
+
+        return $this->json();
     }
 
     public function method(): string

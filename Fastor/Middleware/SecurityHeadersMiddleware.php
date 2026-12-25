@@ -21,7 +21,10 @@ class SecurityHeadersMiddleware
     {
         $response = $next($request);
         foreach ($this->headers as $key => $value) {
-            $response->header($key, $value);
+            // A route may have set a stricter one.
+            if ($response->getHeader($key) === null) {
+                $response->header($key, $value);
+            }
         }
 
         return $response;

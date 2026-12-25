@@ -8,7 +8,7 @@ use Fastor\BackgroundTasks;
 
 /**
  * Everything that belongs to one request: its response, the dependencies
- * resolved for it, and their teardown. Closing it breaks every reference
+ * created for it, and their teardown. Closing it breaks every reference
  * between them, so memory is freed at once instead of waiting for the GC.
  *
  * @internal
@@ -23,9 +23,9 @@ final class Scope
     /** The exception the request ended with, if any. */
     public ?\Throwable $error = null;
     public array $pathParams = [];
-    public int $route = -1;
-    /** Methods allowed for the path when the route was found under another method. */
-    public ?array $allowedMethods = null;
+    /** Handles the request once global middleware let it pass. */
+    public ?\Closure $handler = null;
+    public ?\Fastor\WebSocket\Handshake $handshake = null;
     /** WebSocket connection and frame, for WebSocket handlers. */
     public ?\Fastor\WebSocket\Connection $connection = null;
     public ?\Fastor\WebSocket\Frame $frame = null;
@@ -55,6 +55,7 @@ final class Scope
             }
         }
         $this->instances = [];
+        $this->error = null;
 
         return $failure;
     }

@@ -141,7 +141,7 @@ final class Hydrator
             }
 
             // PHPDoc can narrow a type ("non-empty-string"), which only Valinor understands.
-            $promoted = !$isProperty && $field->isPromoted() ? $class->getProperty($field->getName()) : null;
+            $promoted = !$isProperty && $field->isPromoted() ? $field->getDeclaringClass()->getProperty($field->getName()) : null;
             $documented = $isProperty ? $field : $promoted;
             if (($documented !== null && $documented->getDocComment() !== false) || $this->usesValinor($field)) {
                 return null;

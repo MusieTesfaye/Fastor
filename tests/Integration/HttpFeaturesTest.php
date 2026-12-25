@@ -11,6 +11,7 @@ use Fastor\Middleware\CorsMiddleware;
 use Fastor\Middleware\SecurityHeadersMiddleware;
 use Fastor\Router;
 use Fastor\Testing\TestCase;
+use Fastor\Testing\TestClient;
 use Fastor\Validation\Attributes\Email;
 use Fastor\Validation\Attributes\Min;
 
@@ -32,7 +33,7 @@ class HttpFeaturesTest extends TestCase
 {
     public function testResponses()
     {
-        $app = new App(debug: false);
+        $app = new App(docs: true);
         $user = ['email' => 'a@b.co', 'password' => 'secret-hash'];
         $app->get('/model', fn() => $user, response: UserOut::class);
         $app->get('/models', fn() => [$user, new UserIn(...$user)], response: 'list<Tests\Integration\UserOut>');
@@ -72,10 +73,8 @@ class HttpFeaturesTest extends TestCase
         // Nested objects are checked too.
         $bad = $ok + ['friend' => ['email' => 'x', 'password' => '1']];
         $this->same(['friend.email', 'friend.password'], array_column($this->json('POST', '/users', $bad)->assertStatus(422)->json()['details'], 'path'));
-        $raw = new Request(new \Fastor\Testing\RawRequest('POST', '/users', ['content-type' => 'application/json'], null, '{bad'));
-        $this->same(400, $app->handleVirtualRequest($raw)->getStatusCode());
-        $raw = new Request(new \Fastor\Testing\RawRequest('POST', '/users', ['content-type' => 'application/json'], null, '"text"'));
-        $this->same(400, $app->handleVirtualRequest($raw)->getStatusCode());
+        $this->same(400, new TestClient($app)->request('POST', '/users', body: '{bad', headers: ['content-type' => 'application/json'])->response()->getStatusCode());
+        $this->same(400, new TestClient($app)->request('POST', '/users', body: '"text"', headers: ['content-type' => 'application/json'])->response()->getStatusCode());
     }
 
     public function testMiddlewareAndErrors()
@@ -118,14 +117,16 @@ class HttpFeaturesTest extends TestCase
 
         $this->get('/v1/users')->assertStatus(200)->assertContent('"list"');
         $this->same(['mw', 'handler', 'task'], $log);
-        $this->get('/v1/users/')->assertStatus(200);
-        $this->get('/v1/users/J%C3%B6%2Fx')->assertContent('"Jö/x"');
+        // One path per route: rules about "/v1/users" cannot be bypassed.
+        $this->same('/v1/users?a=1', $this->get('/v1/users/?a=1')->assertStatus(308)->response()->getHeader('Location'));
+        $this->get('/v1/users/J%C3%B6%20x')->assertContent('"Jö x"');
+        $this->get('/v1/users/a%2Fx')->assertStatus(404);
         $this->get('/users')->assertStatus(404);
     }
 
     public function testOpenApi()
     {
-        $app = new App(title: 'Shop', version: '2.0');
+        $app = new App(title: 'Shop', version: '2.0', docs: true);
         $app->provide('auth', new \Fastor\Auth\Bearer());
         $app->post('/users/{id:\d+}', fn(int $id, UserIn $user, #[\Fastor\Attributes\Auth] string $token, #[Min(1)] int $n = 5) => 1,
             response: UserOut::class, status: 201, tags: ['users'], summary: 'Create');
@@ -145,7 +146,7 @@ class HttpFeaturesTest extends TestCase
 
     public function testNothingIsRetained()
     {
-        $app = new App();
+        $app = new App(accessLog: false);
         $app->provide('user', function (Request $r) { yield (object) ['request' => $r]; });
         $refs = [];
         $app->post('/x', function (Request $r, UserIn $u, #[\Fastor\Depends\Depends('user')] $user, BackgroundTasks $t) use (&$refs) {

@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 namespace Fastor;
 
-use Fastor\Logging\Logger;
+use Psr\Log\LoggerInterface;
 
 /**
- * Work to do after the response has been sent, in the same coroutine:
+ * Work to do after the response has been sent, in the same coroutine. Dropped
+ * when the request fails, so nobody gets a confirmation of what did not happen.
  *
  *     $app->post('/signup', function (Signup $data, BackgroundTasks $tasks) {
  *         $tasks->add(send_welcome_email(...), $data->email);
@@ -26,7 +27,7 @@ class BackgroundTasks
     }
 
     /** @internal */
-    public function run(): void
+    public function run(LoggerInterface $logger): void
     {
         // A task may add more tasks, so take them one by one.
         while ($next = array_shift($this->tasks)) {
@@ -34,7 +35,7 @@ class BackgroundTasks
             try {
                 $task(...$args);
             } catch (\Throwable $e) {
-                Logger::error('Background task failed: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
+                $logger->error('Background task failed: ' . $e->getMessage(), ['exception' => $e]);
             }
         }
     }

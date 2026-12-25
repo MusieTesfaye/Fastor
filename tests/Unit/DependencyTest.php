@@ -63,7 +63,8 @@ class DependencyTest extends TestCase
         $app->get('/greet/{times}', [Greeter::class, 'greet']);
         $app->get('/greet2/{times}', Greeter::class . '@greet');
 
-        $this->same($this->get('/service')->json(), $this->get('/service')->json());
+        $app->get('/twice', fn(Service $a, Service $b) => $a === $b);
+        $this->get('/twice')->assertContent('true');
         // Autowired classes must not keep the user of an earlier request.
         foreach (['/account' => 'owner', '/greet/2' => 'hi', '/greet2/2' => 'hi'] as $path => $key) {
             $this->get($path, ['x-user' => 'alice'])->assertJson([$key => 'alice']);
@@ -122,6 +123,12 @@ class DependencyTest extends TestCase
             'interface' => fn(App $a) => $a->get('/', fn(\Countable $x) => 1),
             'circular' => fn(App $a) => $a->get('/', fn(LoopA $x) => 1),
             'pdo' => fn(App $a) => $a->get('/', fn(\PDO $x) => 1),
+            'singleton that needs the request' => function (App $a) {
+                $a->provide('user', fn(Request $r) => 'x');
+                $a->singleton('shared', fn(#[Depends('user')] $user) => $user);
+            },
+            'factory nobody uses yet' => fn(App $a) => $a->provide('x', fn(#[Depends('nope')] $y) => 1),
+            'websocket' => fn(App $a) => $a->websocket('/', fn(#[Depends('nope')] $y) => 1),
             'handler' => fn(App $a) => $a->get('/', 'no_such_function'),
         ];
         foreach ($cases as $name => $setup) {
@@ -135,11 +142,6 @@ class DependencyTest extends TestCase
             throw new \Exception("$name should fail at boot");
         }
 
-        $app = new App();
-        $app->provide('user', fn(Request $r) => 'x');
-        $app->singleton('shared', fn(#[Depends('user')] $user) => $user);
-        $app->get('/', fn(#[Depends('shared')] $x) => $x);
-        $this->get('/')->assertStatus(500);
     }
 
     public function testPool()

@@ -14,18 +14,6 @@ if (!function_exists('app')) {
     }
 }
 
-if (!function_exists('cache')) {
-    /**
-     * Get the Cache configurator instance.
-     *
-     * @return \Fastor\Cache\CacheConfigurator
-     */
-    function cache(): \Fastor\Cache\CacheConfigurator
-    {
-        return app()->cache();
-    }
-}
-
 if (!function_exists('env')) {
     /**
      * Gets the value of an environment variable.
@@ -82,8 +70,7 @@ if (!function_exists('request')) {
      */
     function request(): \Fastor\Http\Request
     {
-        return \Fastor\Runtime\Context::request()
-            ?? throw new \LogicException('request() was called outside of a request');
+        return \Fastor\Runtime\Context::request();
     }
 }
 

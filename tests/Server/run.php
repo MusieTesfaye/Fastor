@@ -42,20 +42,45 @@ function together(int $count, callable $callback): array
     return array_map(fn() => $channel->pop(20), range(1, $count));
 }
 
-function webSocket(string $path): object
+function webSocket(string $path, array $headers = []): object
 {
     $class = Engine::name('Coroutine\Http\Client');
     $client = new $class('127.0.0.1', PORT);
-    $client->set(['timeout' => 3]);
+    $client->set(['timeout' => 1]);
+    $client->setHeaders($headers);
     $client->upgrade($path);
     return $client;
 }
 
-/** OpenSwoole's client returns the close frame, Swoole's returns an empty string. */
-function wasClosed(object $client): bool
+/** Everything that arrives until nothing does for a moment. */
+function received(object $client, float $wait = 0.3, bool $left = false): array
 {
-    $frame = $client->recv();
-    return is_object($frame) ? ($frame->code ?? null) === 1008 : $frame === '' || $client->connected === false;
+    $messages = [];
+    $until = microtime(true) + $wait;
+    // Swoole returns pings here, OpenSwoole does not. They do not count.
+    while ($client->connected && ($rest = $until - microtime(true)) > 0 && is_object($frame = $client->recv($rest))) {
+        if ($frame->opcode === 1 && ($left || !str_contains($frame->data, '"left"'))) {
+            $messages[] = $frame->data;
+            $until = microtime(true) + $wait;
+        }
+    }
+    return $messages;
+}
+
+/** Connect and only answer pings, as browsers do. The clients of the engines differ in that. */
+function listensFor(float $seconds): bool
+{
+    $socket = stream_socket_client('tcp://127.0.0.1:' . PORT);
+    fwrite($socket, "GET /feed HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        . 'Sec-WebSocket-Key: ' . base64_encode(random_bytes(16)) . "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    stream_set_timeout($socket, 0, 200_000);
+    $until = microtime(true) + $seconds;
+    while (microtime(true) < $until && !feof($socket)) {
+        if (str_contains((string) fread($socket, 1000), "\x89\x00")) {
+            fwrite($socket, "\x8a\x80\x01\x02\x03\x04");
+        }
+    }
+    return !feof($socket);
 }
 
 function start(array $env): mixed
@@ -85,6 +110,7 @@ function stop(mixed $process): void
 
 function inCoroutine(callable $callback): void
 {
+    Engine::enableHooks(); // So that waiting in one coroutine does not stop the others.
     Engine::name('Coroutine')::create(function () use ($callback) {
         try {
             $callback();
@@ -141,17 +167,81 @@ inCoroutine(function () use ($file) {
     check('a stream stops when the client leaves', file_get_contents($file) === 'stopped', file_get_contents($file));
 
     $ws = webSocket('/rooms/red?user=ann');
-    $ws->push('first'); // Sent while the open handler is still running.
-    $frame = $ws->recv();
-    check('WebSocket path, query and state', ($frame->data ?? null) === '{"room":"red","text":"first","user":"ann"}', $frame->data ?? $frame);
-    check('WebSocket refused by the open handler', wasClosed(webSocket('/rooms/red')));
-    check('unknown WebSocket path', wasClosed(webSocket('/nowhere')));
+    $ws->push('first');
+    check('WebSocket path, query and middleware attributes', ($got = received($ws)) === ['welcome', '{"room":"red","text":"first","user":"ann"}'], $got);
+
+    $refused = [
+        401 => webSocket('/rooms/red'),
+        403 => webSocket('/rooms/closed?user=eve'),
+        404 => webSocket('/nowhere'),
+    ];
+    check('a refused WebSocket never connects', array_map(fn($c) => $c->statusCode, $refused) === [401 => 401, 403 => 403, 404 => 404],
+        array_map(fn($c) => $c->statusCode, $refused));
+    $foreign = webSocket('/rooms/red?user=ann', ['Origin' => 'https://evil.test']);
+    $same = webSocket('/rooms/red?user=ann', ['Origin' => 'http://127.0.0.1:' . PORT, 'Host' => '127.0.0.1:' . PORT]);
+    check('other websites cannot connect', [$foreign->statusCode, $same->statusCode] === [403, 101], [$foreign->statusCode, $same->statusCode]);
+    $same->close();
+
+    $many = array_map(fn($i) => "wait$i", range(1, 30));
+    foreach ($many as $text) {
+        $ws->push($text);
+    }
+    check('messages are handled in order', ($got = received($ws, 0.5)) === $many, $got);
+    $ws->push('crash');
+    $got = received($ws);
+    check('an error in a handler is reported without details', count($got) === 1 && str_contains($got[0], 'Internal Server Error') && !str_contains($got[0], 'secret'), $got);
+    for ($i = 0; $i < 500; $i++) {
+        @$ws->push('wait' . str_repeat('x', 100));
+    }
+    $handled = count(received($ws));
+    check('a client that floods is disconnected', $handled < 50, $handled);
+
+    // Someone is still waiting to be accepted while the message is sent.
+    $inRed = [webSocket('/rooms/red?user=a'), webSocket('/rooms/red?user=b'), webSocket('/rooms/red?user=c'), webSocket('/rooms/red?user=d')];
+    $inBlue = webSocket('/rooms/blue?user=e');
+    array_map(received(...), [...$inRed, $inBlue], array_fill(0, 5, 0.1));
+    $waiting = Engine::createChannel(1);
+    Engine::name('Coroutine')::create(function () use ($waiting) {
+        $client = webSocket('/rooms/red?user=late');
+        $waiting->push(received($client));
+    });
+    usleep(30_000);
+    $inRed[0]->push('all');
+    $got = array_map(received(...), $inRed);
+    check('a room reaches its members on all workers', $got === array_fill(0, 4, ['{"event":"said","data":"a"}']), $got);
+    check('and nobody else', ($got = [received($inBlue), $waiting->pop(2)]) === [[], ['welcome']], $got);
+    $inRed[1]->close();
+    usleep(100_000);
+    check('the close handler can tell the room', in_array('{"event":"left","data":"b"}', $got = received($inRed[2], left: true), true), $got);
 
     $listeners = [webSocket('/feed'), webSocket('/feed'), webSocket('/feed'), webSocket('/feed')];
-    usleep(100_000);
     $listeners[0]->push('hello');
-    $received = array_map(fn($listener) => $listener->recv()->data ?? null, $listeners);
-    check('broadcast reaches all workers', array_unique($received) === ['{"event":"said","data":"hello"}'], $received);
+    $got = array_map(received(...), $listeners);
+    check('broadcast reaches all workers', $got === array_fill(0, 4, ['{"event":"said","data":"hello"}']), $got);
+
+    $created = array_unique(array_map(fn($b) => json_decode($b, true)['created'] ?? $b, together(40, fn() => client('GET', '/singleton')->body)));
+    check('concurrent requests create a singleton once', $created === [1], $created);
+    $client = client('GET', '/cut');
+    check('a stream that breaks off does not look complete', $client->statusCode < 0 || $client->body !== 'a', [$client->statusCode, $client->body]);
+    $client = client('POST', '/raw', ['Content-Type' => 'application/json'], '[' . str_repeat('[],', 600_000) . '[]]');
+    check('JSON that would use up the memory is refused', $client->statusCode === 413, $client->statusCode);
+    $client = client('POST', '/raw', ['Content-Type' => 'application/json'], str_repeat(' ', 3_000_000));
+    check('a body that is too large is refused', $client->statusCode !== 200, $client->statusCode);
+
+    // The idle timeout is 2 seconds here. A listener that answers pings stays.
+    $pid = json_decode(client('GET', '/memory')->body)->pid;
+    $half = stream_socket_client('tcp://127.0.0.1:' . PORT);
+    fwrite($half, "GET / HT");
+    stream_set_timeout($half, 5);
+    [$slow, $closed, $kept] = together(3, fn($i) => match ($i) {
+        0 => ['slow', client('GET', '/slow')->body],
+        1 => ['half', [fread($half, 100), feof($half)]],
+        2 => ['kept', listensFor(3.3)],
+    });
+    $results = array_column([$slow, $closed, $kept], 1, 0);
+    check('a slow handler is not cut off', $results['slow'] === '"slow"', $results['slow']);
+    check('half a request is', $results['half'] === ['', true], $results['half']);
+    check('a quiet WebSocket client stays connected', $results['kept'] === true, $results['kept']);
 
     $memory = function (): array {
         $bytes = [];
