@@ -1,7 +1,7 @@
 {
     "name": "fastor/fastor",
-    "description": "High-performance, async-by-default PHP framework inspired by FastAPI.",
-    "version": "0.1.2",
+    "description": "Fast, typed, coroutine-based PHP framework inspired by FastAPI.",
+    "version": "0.2.0",
     "type": "library",
     "license": "MIT",
     "authors": [
@@ -14,18 +14,23 @@
         "php",
         "async",
         "swoole",
+        "openswoole",
         "performance",
         "mlops",
         "microservices"
     ],
     "require": {
-        "php": ">=8.2",
-        "openswoole/core": "^22.0",
-        "laminas/laminas-diactoros": "^3.0",
-        "nikic/fast-route": "^1.3",
-        "cuyz/valinor": "^1.0",
-        "vlucas/phpdotenv": "^5.5",
-        "symfony/cache": "^7.4"
+        "php": "~8.5.0 || ~8.6.0",
+        "ext-mbstring": "*",
+        "cuyz/valinor": "^2.8",
+        "nikic/fast-route": "^1.4",
+        "psr/simple-cache": "^3.0",
+        "symfony/cache": "^8.1",
+        "vlucas/phpdotenv": "^5.8"
+    },
+    "suggest": {
+        "ext-openswoole": "The server, for PHP 8.5 and 8.6. This or ext-swoole is required to run an app.",
+        "ext-swoole": "Alternative server, for PHP 8.5."
     },
     "autoload": {
         "psr-4": {
@@ -39,12 +44,7 @@
         "Fastor/bin/fastor"
     ],
     "scripts": {
-        "post-install-cmd": [
-            "php Fastor/bin/fastor init"
-        ],
-        "post-update-cmd": [
-            "php Fastor/bin/fastor init"
-        ]
+        "test": "@php tests/run.php"
     },
     "minimum-stability": "stable",
     "prefer-stable": true

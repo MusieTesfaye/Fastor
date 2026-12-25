@@ -1,30 +1,33 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Auth;
 
-use Fastor\Http\Request;
 use Fastor\Exceptions\HttpException;
+use Fastor\Http\Request;
 
-class ApiKey
+/** Extracts an API key from a header or the query string. Checking it is up to the app. */
+class ApiKey implements SecurityScheme
 {
+    /** @param 'header'|'query' $in */
     public function __construct(
-        private string $name = 'api_key',
-        private string $in = 'header' // 'header' or 'query'
+        private readonly string $name = 'X-API-Key',
+        private readonly string $in = 'header'
     ) {}
 
-    /**
-     * Extracts an API key from header or query.
-     */
     public function __invoke(Request $request): string
     {
-        $val = $this->in === 'header' 
-            ? $request->header($this->name) 
-            : $request->query($this->name);
-
-        if (!$val) {
+        $value = $this->in === 'header' ? $request->header($this->name) : $request->query($this->name);
+        if (!is_string($value) || $value === '') {
             throw new HttpException(401, "Missing API Key ({$this->name} in {$this->in})");
         }
 
-        return $val;
+        return $value;
+    }
+
+    public function securityScheme(): array
+    {
+        return ['ApiKeyAuth' => ['type' => 'apiKey', 'in' => $this->in, 'name' => $this->name]];
     }
 }

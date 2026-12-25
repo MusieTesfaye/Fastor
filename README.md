@@ -1,237 +1,225 @@
 # Fastor
 
-High-performance, async-by-default PHP framework inspired by FastAPI.
-
-## Features
-
-- **Blazing Fast**: Built on OpenSwoole for maximum performance (>15k RPS with full validation).
-- **Async by Default**: Fully supports coroutines and non-blocking I/O.
-- **Elite Caching**: Integrated Symfony Cache with boot-time warmup and native support for Redis, APCu, and Filesystem.
-- **Pydantic-like Validation**: Extensible, type-safe request/response DTO validation using the `Constraint` system.
-- **Automatic OpenAPI**: Generates Swagger UI and OpenAPI JSON automatically.
-- **Pluggable Database**: Use any ORM (Eloquent, Cycle) or raw PDO via Dependency Injection.
-
-## Installation
-
-```bash
-composer require fastor/fastor
-```
-
-After installation, the `fastor` CLI tool can be installed to your project root by running:
-
-```bash
-php vendor/bin/fastor init
-```
-
-This creates a `./fastor` executable in your root for easier access. It's also always available at `vendor/bin/fastor`.
-
-## Quick Start
-
-Create a `main.php`:
+A fast, typed, coroutine-based PHP framework inspired by FastAPI. Your function
+signatures are the validation, the dependency injection and the documentation.
 
 ```php
 <?php
 
-$app = app();
+require __DIR__ . '/vendor/autoload.php';
 
-$app->get("/hello/{name}", function(string $name) {
-    return ["message" => "Hello, $name!"];
-});
+use Fastor\App;
+use Fastor\Validation\Attributes\{Email, Range};
 
-// Auto-validated DTO (No #[Body] needed!)
-$app->post("/register", function(UserRequest $req): UserResponse {
-    return $req; // Automatically mapped to UserResponse
-});
+class SignUp
+{
+    public function __construct(
+        #[Email] public string $email,
+        #[Range(18, 99)] public int $age,
+    ) {}
+}
+
+$app = new App(title: 'My API');
+
+$app->get('/hello/{name}', fn(string $name, int $times = 1) => ['hello' => $name, 'times' => $times]);
+
+$app->post('/signup', fn(SignUp $data) => $data, status: 201);
 
 $app->run();
 ```
 
-Run your app:
+```bash
+php main.php
+```
+
+Open [localhost:8000/docs](http://localhost:8000/docs) for the generated documentation.
+
+## Installation
+
+| PHP | OpenSwoole 26.11 | Swoole 6.3 |
+|-----|------------------|------------|
+| 8.5 | yes              | yes        |
+| 8.6 | yes              | not yet: Swoole 6.3 does not compile on 8.6 |
 
 ```bash
-./fastor run main.php
+pecl install openswoole        # or swoole
+composer require fastor/fastor
+php vendor/bin/fastor init     # writes a main.php to start from
 ```
 
-## CLI Usage
+The framework stays in `vendor/`. Your project is `main.php` and whatever you add to it.
 
-Fastor provides a powerful CLI for running your applications.
+`php main.php` starts the server. `vendor/bin/fastor run [file]` does the same and takes
+`--host`, `--port`, `--workers` and `--env`. The defaults come from `FASTOR_HOST`, `PORT`,
+`FASTOR_WORKERS` and `FASTOR_ENV`, which can also be in a `.env` file.
 
-```bash
-./fastor run [file.php] [options]
+For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
+
+## Parameters
+
+| Declaration | Comes from |
+|---|---|
+| name matches `{name}` in the path | path |
+| scalar, `array`, backed enum, `DateTimeImmutable` | query string (`?tags[]=a&tags[]=b` for arrays) |
+| class with public properties | JSON or form body; the query string for GET |
+| `#[Query]`, `#[Header]`, `#[Cookie]`, `#[Body]` | what it says; `$userAgent` reads `user-agent` |
+| `#[Body(listOf: Item::class)] array $items` | JSON list of objects |
+| any other class, `#[Depends(...)]` | dependency injection |
+| `Request`, `Response`, `BackgroundTasks`, `Broadcast`, `App` | the framework |
+
+Invalid input gets a 422 that lists every problem:
+
+```json
+{"error": "Validation Failed", "details": [{"in": "body", "path": "age", "message": "Must be between 18 and 99"}]}
 ```
 
-### Options:
-- `--host <host>`: Specify the host (default: `0.0.0.0`).
-- `--port <port>`: Specify the port (default: `8000`).
-- `--env <env>`: Specify the environment (default: `production`).
+Constraints are `Email`, `Min`, `Max`, `Range` and `Pattern`. They work on properties, also of
+nested objects, and on parameters: `#[Range(1, 100)] int $limit = 20`. Implement
+`Fastor\Validation\Constraint` for your own. PHPDoc types such as `list<Item>` and
+`non-empty-string` are enforced as well, by [Valinor](https://github.com/CuyZ/Valinor).
 
-## Server Control
+## Responses
 
-Fastor handles both HTTP and WebSockets on the same port by default. You can disable either protocol if needed:
+Return data to send JSON. A response model keeps everything else private:
 
 ```php
-$app = app();
-$app->disableWs();   // Pure HTTP server
-$app->disableHttp(); // Pure WebSocket server
+$app->get('/users/{id}', fn(int $id, Users $users) => $users->find($id), response: UserOut::class);
+$app->get('/users', fn(Users $users) => $users->all(), response: 'list<App\UserOut>');
 ```
 
-## Authentication
+Return a `Response` for anything else (`html`, `text`, `file`, `redirect`, `cookie`, `stream`), or
+`yield` strings to stream them. `abort(404, 'Not Found')` stops with an error, and
+`$app->exceptionHandler(MyException::class, fn($e) => ...)` handles your own exceptions.
 
-Fastor uses a "Dependency Injection" pattern for authentication, similar to FastAPI.
+## Dependencies
+
+Classes are created automatically. Register what needs setting up:
 
 ```php
-use Fastor\Attributes\Auth;
-use Fastor\Auth\Bearer;
-
-// 1. Register an auth dependency
-$app->registerDependency('auth', new Bearer());
-
-// 2. Use it in your routes
-$app->get("/protected", function(#[Auth] string $token) {
-    return ["token" => $token];
-});
+$app->singleton(Mailer::class, fn() => new Mailer(env('SMTP_URL')));       // once per worker
+$app->provide(Tenant::class, fn(Request $r) => Tenant::of($r->header('host'))); // once per request
 ```
 
-You can use `Fastor\Auth\Bearer` or `Fastor\Auth\ApiKey`, or create your own callable class.
-
-## Database Integration
-
-Fastor is database-agnostic. You can plug in any database layer using Dependency Injection.
-
-### Using Raw PDO
+Any function can be a dependency, with parameters like a route's:
 
 ```php
-use Fastor\Depends\Depends;
-
-$app->registerDependency('db', function() {
-    return new PDO('sqlite:database.sqlite');
-});
-
-$app->get("/users", function(#[Depends('db')] PDO $db) {
-    return $db->query("SELECT * FROM users")->fetchAll(PDO::FETCH_ASSOC);
-});
-```
-
-### Using Cycle ORM
-
-Fastor works beautifully with Cycle ORM. Just register the ORM as a dependency:
-
-```php
-use Cycle\ORM\ORMInterface;
-
-// 1. Setup and register Cycle 
-$app->registerDependency(ORMInterface::class, function() {
-    return $myConfiguredCycleInstance;
-});
-
-// 2. Use it in your routes
-$app->get("/users", function(ORMInterface $orm) {
-    return $orm->getRepository(User::class)->findAll();
-});
-```
-
-### Using Eloquent
-
-## Validation & DTOs
-
-Fastor treats validation as a first-class citizen. Most of the time, you don't even need attributes:
-
-```php
-use Fastor\Attributes\Body;
-use Fastor\Validation\Attributes\{Email, Range};
-
-class UserRequest {
-    #[Email]
-    public string $email;
-
-    #[Range(18, 99)]
-    public int $age;
+function current_user(#[Auth] string $token, Users $users): User
+{
+    return $users->byToken($token) ?? abort(401, 'Unknown token');
 }
 
-class UserResponse {
-    public string $email;
-    public bool $status = true;
-}
-
-// Automatic Request & Response Validation!
-$app->post("/register", function(UserRequest $req): UserResponse {
-    return $req; 
-});
+$app->provide('auth', new Bearer());
+$app->get('/me', fn(#[Depends(current_user(...))] User $user) => $user, response: UserOut::class);
 ```
 
-## Automatic Dependency Injection (Auto-wiring)
+Mistakes, such as a dependency that does not exist, stop the server at startup.
 
-Fastor can automatically resolve your dependencies. No registration needed for concrete classes!
+### Database connections
+
+Requests run concurrently, and one connection cannot serve two of them at once. **Do not
+register a connection as a singleton.** Use a pool, which lends one to each request:
 
 ```php
-class UserRepository {
-    public function find(int $id) { /* ... */ }
-}
+use Fastor\Runtime\Pool;
 
-class UserService {
-    public function __construct(
-        private UserRepository $repo
-    ) {}
+$pool = new Pool(fn() => new PDO($dsn, $user, $password), size: 16);
+$app->provide(PDO::class, $pool->lease(...));
 
-    public function getUser(int $id) {
-        return $this->repo->find($id);
+$app->get('/users', fn(PDO $db) => $db->query('SELECT id, name FROM users')->fetchAll(PDO::FETCH_ASSOC));
+```
+
+A factory that uses `yield` can clean up. It finishes before the response is sent, and sees the
+exception if there was one:
+
+```php
+$app->provide(Transaction::class, function (PDO $db) {
+    $db->beginTransaction();
+    try {
+        yield new Transaction($db);
+        $db->commit();
+    } catch (Throwable $e) {
+        $db->rollBack();
+        throw $e;
     }
-}
-
-// Fastor automatically instantiates UserService and UserRepository!
-$app->get("/user/{id}", function(int $id, UserService $service) {
-    return $service->getUser($id);
 });
 ```
 
-### Manual Registration
-If you need to inject an interface or a pre-configured instance (like a DB connection), use `registerDependency`.
-
-## Real-World Example: Social Hub
-
-For a comprehensive showcase of Fastor's capabilities—including simultaneous HTTP/WebSocket handling, hybrid database usage (PDO & Cycle ORM), and complex DTO validation—see the [Social Hub Example](file:///home/blacker/Desktop/Fastor/examples/social_hub.php).
+## Routers and middleware
 
 ```php
-// examples/social_hub.php snippet
-$app->post("/posts", function(PostRequest $req, PostService $service, Broadcast $broadcast) {
-    $post = $service->create($req);
-    
-    // Notify all WebSocket clients about the new post
-    $broadcast->emit('new_post', [
-        'title' => $post->title,
-        'author' => $post->author->username
-    ]);
+$users = new Router(prefix: '/users', tags: ['users'], middleware: [new RequireLogin()]);
+$users->get('/{id:\d+}', [UserController::class, 'show']);
+$app->include($users, '/v1');
 
-    return $post;
+$app->addMiddleware(new CorsMiddleware(['allow_origin' => ['https://example.com']]));
+$app->addMiddleware(function (Request $request, callable $next) {
+    $response = $next($request); // Always a Response, also after an error.
+    return $response->header('X-Request-Id', $request->id());
 });
 ```
 
-
-Fastor is designed for elite performance in production environments.
-
-### Framework Warmup
-When you call `$app->run()`, Fastor enters a `boot()` phase. During this phase:
-1. The **Valinor Mapper** is pre-initialized and cached.
-2. All route handlers are scanned, and their **Reflection Metadata** is pre-calculated.
-3. Every DTO property is analyzed, and a **Pre-compiled Validation Plan** is generated.
-
-This ensures that during the request cycle, validation is just a series of high-speed method calls with zero reflective overhead.
-
-### Integrated Symfony Cache
-Fastor includes a unified caching layer out of the box:
+## Background tasks
 
 ```php
-// Setup Redis cache
-cache()->redis('redis://localhost');
-
-// Or use the default high-performance file cache
-cache()->file('storage/cache');
+$app->post('/orders', function (Order $order, BackgroundTasks $tasks) {
+    $tasks->add(send_confirmation(...), $order); // Runs after the response was sent.
+    return ['ok' => true];
+});
 ```
 
-## Documentation
+Dependencies that `yield` are released by then, so a task should not use a pooled connection
+of the request. Call `$pool->use(fn(PDO $db) => ...)` inside the task.
 
-Visit [localhost:8000/docs](http://localhost:8000/docs) after starting your app to see the automatic Swagger documentation.
+## WebSockets
 
-## License 
+```php
+$app->websocket('/rooms/{room}',
+    function (Frame $frame, string $room, Connection $client, Broadcast $broadcast) {
+        $broadcast->emit('message', ['room' => $room, 'text' => $frame->data()]);
+        return 'sent'; // Goes to this client.
+    },
+    onOpen: function (Request $request, Connection $client) {
+        $client->state['user'] = $request->query('user') ?? abort(401);
+    },
+);
+```
+
+## Memory
+
+Workers live for a long time, so anything that stays behind adds up. Fastor:
+
+- frees everything about a request when it ends, without waiting for the garbage collector;
+- makes an autowired class per-request when it uses something per-request, so that a shared
+  object cannot keep a user's data;
+- refuses singletons that depend on a request;
+- replaces a worker that keeps using more than 256 MB (`new App(maxMemory: 512)`), after its
+  requests are done and without dropping HTTP connections. WebSocket clients of that worker
+  are disconnected with code 1012 and have to reconnect.
+
+What remains yours: do not collect data in static properties, globals or singletons.
+
+## Testing
+
+`Fastor\Testing\TestCase` sends requests to the app without a server or extension:
+
+```php
+$this->json('POST', '/signup', ['email' => 'a@b.co', 'age' => 30])->assertStatus(201);
+```
+
+Replace a dependency with `$app->setDependency(Mailer::class, $fake)`.
+
+## Upgrading from 0.1
+
+- PHP 8.5 or 8.6 is required.
+- `registerDependency()` creates the dependency for every request when the factory takes a
+  parameter or yields. Before, the first result was reused for everyone, including auth tokens.
+- Fields that a class does not have are ignored instead of rejected.
+- The response is sent after all middleware, so middleware can change it.
+- `#[Response]` and `response:` convert what a handler returns. A return type only documents it.
+- Background tasks run in the same worker. There are no task workers.
+- A WebSocket handler is only called for messages. Use `onOpen` for new connections.
+- `fastor init` creates `main.php` instead of a second `fastor` script in the project.
+
+## License
 
 MIT

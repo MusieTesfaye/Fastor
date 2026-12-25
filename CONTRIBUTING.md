@@ -25,7 +25,7 @@ Fastor follows the [PSR-12](https://www.php-fig.org/psr/psr-12/) coding standard
 
 - **Performance First**: Any changes must be benchmarked. Fastor targets >15k RPS for standard request/response validation cycles.
 - **Async Awareness**: Code must be safe for use within OpenSwoole coroutines. Avoid stateful singletons or static variables that aren't coroutine-local or read-only after boot.
-- **Type Safety**: Use strict typing and the latest PHP features (PHP 8.2+).
+- **Type Safety**: Use strict typing and the latest PHP features (PHP 8.5+). Everything must also run on PHP 8.6.
 - **Extensibility**: When adding validation logic, implement the `Constraint` interface to allow for pre-compiled execution.
 
 ## Adding Custom Validators
@@ -34,7 +34,8 @@ To add a new built-in validator:
 1. Create a new class in `Fastor\Validation\Attributes`.
 2. Implement the `Fastor\Validation\Constraint` interface.
 3. Ensure the attribute is targetable at `TARGET_PROPERTY`.
-4. Add a unit test in `tests/Unit/ValidationTest.php`.
+4. Implement `Fastor\Validation\DescribesSchema` if the rule can be expressed in OpenAPI.
+5. Add a unit test in `tests/Unit/`.
 
 ## Pull Request Process
 
@@ -42,7 +43,8 @@ To add a new built-in validator:
 2.  **Create a Branch**: Create a feature branch for your changes (e.g., `feature/awesome-new-feature` or `fix/issue-description`).
 3.  **Run Tests**: Ensure all existing tests pass before submitting your PR.
     ```bash
-    php tests/run.php
+    php tests/run.php          # no extension needed
+    php tests/Server/run.php   # starts a server, needs openswoole or swoole
     ```
 4.  **Add Tests**: If you are adding a new feature or fixing a bug, please include appropriate tests.
 5.  **Submit PR**: Submit your pull request to the `main` branch. Provide a clear description of the changes.

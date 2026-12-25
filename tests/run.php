@@ -2,6 +2,14 @@
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
+error_reporting(E_ALL);
+set_error_handler(static function (int $level, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $level)) {
+        return false;
+    }
+    throw new \ErrorException($message, 0, $level, $file, $line);
+});
+
 echo "--- FASTOR COMPREHENSIVE TEST SUITE ---\n\n";
 
 $tests = [
@@ -9,12 +17,14 @@ $tests = [
     \Tests\Unit\RouterTest::class,
     \Tests\Unit\MapperTest::class,
     \Tests\Unit\ParameterResolverTest::class,
-    // \Tests\Unit\AuthTest::class,
+    \Tests\Unit\AuthTest::class,
+    \Tests\Unit\HydratorTest::class,
+    \Tests\Unit\DependencyTest::class,
     \Tests\Unit\CacheTest::class,
     
     // Integration Tests
     \Tests\Integration\AppFlowTest::class,
-    // \Tests\Integration\DatabaseIntegrationTest::class,
+    \Tests\Integration\HttpFeaturesTest::class,
     \Tests\Integration\OpenApiDocTest::class,
     \Tests\Integration\SocialHubTest::class,
 ];
@@ -22,6 +32,8 @@ $tests = [
 // Ensure we load the test files manually since our autoloader might be configured for Fastor/ only
 foreach (glob(__DIR__ . '/Unit/*.php') as $filename) require_once $filename;
 foreach (glob(__DIR__ . '/Integration/*.php') as $filename) require_once $filename;
+
+\Fastor\Logging\Logger::disable();
 
 $failCount = 0;
 foreach ($tests as $testClass) {
@@ -31,7 +43,7 @@ foreach ($tests as $testClass) {
         (new $testClass())->run();
     } catch (\Throwable $e) {
         echo "FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";
-        // echo $e->getTraceAsString() . "\n";
+        echo "  at {$e->getTrace()[0]["file"]}:{$e->getTrace()[0]["line"]}\n";
         $failCount++;
     }
 }

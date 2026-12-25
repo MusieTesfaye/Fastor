@@ -1,19 +1,28 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Exceptions;
 
 class HttpException extends \Exception
 {
-    private mixed $detail;
-
-    public function __construct(int $statusCode, mixed $detail = null, \Throwable $previous = null)
-    {
+    /** @param array<string, string> $headers Sent with the error response. */
+    public function __construct(
+        int $statusCode,
+        private readonly mixed $detail = null,
+        ?\Throwable $previous = null,
+        private readonly array $headers = [],
+    ) {
         parent::__construct(is_string($detail) ? $detail : 'HTTP Exception', $statusCode, $previous);
-        $this->detail = $detail;
     }
 
     public function getDetail(): mixed
     {
         return $this->detail;
+    }
+
+    public function getHeaders(): array
+    {
+        return $this->headers;
     }
 }

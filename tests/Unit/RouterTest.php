@@ -54,7 +54,6 @@ class RouterTest
 
     public function run()
     {
-        echo "Running RouterTest... ";
         $this->testRouteRegistration();
         $this->testRoutePreMatch();
         $this->testIncludeRouter();

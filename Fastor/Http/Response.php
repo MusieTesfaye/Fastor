@@ -1,54 +1,67 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Http;
 
+/**
+ * The response is buffered and sent once, after all middleware has run, so
+ * middleware can still change headers and status on the way out.
+ */
 class Response
 {
-    private $swooleResponse;
+    private ?int $status = null;
+    private string $body = '';
+    private bool $hasBody = false;
+    private bool $sent = false;
+    /** @var array<string, string> Keyed by the name as it will be sent. */
+    private array $headers = [];
+    /** @var list<array> */
+    private array $cookies = [];
+    private ?string $file = null;
+    private ?iterable $stream = null;
 
-    public function __construct($swooleResponse)
-    {
-        $this->swooleResponse = $swooleResponse;
-    }
+    /** @param object $raw The OpenSwoole or Swoole response. */
+    public function __construct(private readonly object $raw) {}
 
     public function status(int $code): self
     {
-        $this->swooleResponse->status($code);
+        $this->status = $code;
         return $this;
     }
 
     public function header(string $key, string $value): self
     {
-        $this->swooleResponse->header($key, $value);
+        if (strpbrk($key . $value, "\r\n") !== false) {
+            throw new \InvalidArgumentException("Header '" . trim($key) . "' must not contain line breaks");
+        }
+        $this->headers[ucwords(strtolower($key), '-')] = $value;
         return $this;
     }
 
     public function json(mixed $data): self
     {
-        $this->header('Content-Type', 'application/json');
-        $this->swooleResponse->end(json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-        return $this;
+        return $this->body(Json::encode($data), 'application/json');
     }
 
     public function html(string $html): self
     {
-        $this->header('Content-Type', 'text/html');
-        $this->swooleResponse->end($html);
-        return $this;
+        return $this->body($html, 'text/html; charset=utf-8');
     }
 
-    public function end(string $content = ''): void
+    public function text(string $text): self
     {
-        if (method_exists($this->swooleResponse, 'end')) {
-            $this->swooleResponse->end($content);
-        }
+        return $this->body($text, 'text/plain; charset=utf-8');
     }
 
-    public function redirect(string $url, int $code = 302): void
+    public function end(string $content = ''): self
     {
-        $this->status($code);
-        $this->header('Location', $url);
-        $this->end();
+        return $this->body($content);
+    }
+
+    public function redirect(string $url, int $code = 302): self
+    {
+        return $this->status($code)->header('Location', $url)->end();
     }
 
     public function cookie(
@@ -61,31 +74,135 @@ class Response
         bool $httponly = false,
         string $samesite = ''
     ): self {
-        $this->swooleResponse->cookie($name, $value, $expire, $path, $domain, $secure, $httponly, $samesite);
+        $this->cookies[] = [$name, $value, $expire, $path, $domain, $secure, $httponly, $samesite];
         return $this;
     }
 
-    public function file(string $path): void
+    public function file(string $path, ?string $contentType = null): self
     {
-        if (!file_exists($path)) {
-            $this->status(404)->end('File not found');
-            return;
+        if (!is_file($path)) {
+            return $this->status(404)->text('File not found');
         }
-        $this->swooleResponse->sendfile($path);
+        $this->clearBody();
+        $this->file = $path;
+        $this->hasBody = true;
+        if ($contentType !== null) {
+            $this->header('Content-Type', $contentType);
+        }
+        return $this;
     }
 
-    public function swoole()
+    /**
+     * Send chunks as they are produced. Iteration stops when the client leaves.
+     *
+     * @param iterable<string> $chunks
+     */
+    public function stream(iterable $chunks, ?string $contentType = null): self
     {
-        return $this->swooleResponse;
+        $this->clearBody();
+        $this->stream = $chunks;
+        $this->hasBody = true;
+        if ($contentType !== null || !isset($this->headers['Content-Type'])) {
+            $this->header('Content-Type', $contentType ?? 'text/plain; charset=utf-8');
+        }
+        return $this;
     }
 
     public function getStatusCode(): int
     {
-        return $this->swooleResponse->status ?? 200;
+        return $this->status ?? 200;
+    }
+
+    public function getHeader(string $key): ?string
+    {
+        return $this->headers[ucwords(strtolower($key), '-')] ?? null;
     }
 
     public function getContent(): string
     {
-        return $this->swooleResponse->content ?? '';
+        // A virtual (test) response collects streams and files in the raw object.
+        return $this->sent ? $this->raw->content ?? $this->body : $this->body;
+    }
+
+    /** The underlying OpenSwoole or Swoole response. */
+    public function swoole(): object
+    {
+        return $this->raw;
+    }
+
+    /** @internal */
+    public function hasStatus(): bool
+    {
+        return $this->status !== null;
+    }
+
+    /** @internal */
+    public function hasBody(): bool
+    {
+        return $this->hasBody;
+    }
+
+    /** @internal */
+    public function isStream(): bool
+    {
+        return $this->stream !== null;
+    }
+
+    /** @internal */
+    public function send(): void
+    {
+        if ($this->sent) {
+            return;
+        }
+        $this->sent = true;
+
+        // The handler may have used the raw response itself, or the client may be gone.
+        if (method_exists($this->raw, 'isWritable') && !$this->raw->isWritable()) {
+            $this->stream = null;
+            return;
+        }
+
+        $this->raw->status($this->getStatusCode());
+        foreach ($this->headers as $key => $value) {
+            $this->raw->header($key, $value);
+        }
+        foreach ($this->cookies as $cookie) {
+            $this->raw->cookie(...$cookie);
+        }
+
+        if ($this->file !== null) {
+            $this->raw->sendfile($this->file);
+        } elseif ($this->stream !== null) {
+            try {
+                foreach ($this->stream as $chunk) {
+                    if ($chunk !== '' && $this->raw->write($chunk) === false) {
+                        return;
+                    }
+                }
+                $this->raw->end();
+            } finally {
+                $this->stream = null;
+            }
+        } else {
+            $this->raw->end($this->body);
+        }
+    }
+
+    private function body(string $body, ?string $contentType = null): self
+    {
+        $this->clearBody();
+        $this->body = $body;
+        $this->hasBody = true;
+        if ($contentType !== null) {
+            $this->header('Content-Type', $contentType);
+        }
+        return $this;
+    }
+
+    private function clearBody(): void
+    {
+        $this->body = '';
+        $this->file = null;
+        $this->stream = null;
     }
 }

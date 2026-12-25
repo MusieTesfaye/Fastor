@@ -8,6 +8,8 @@ use Fastor\Http\Response;
 
 class AppFlowTest extends TestCase
 {
+    private App $app;
+
     public function testFullRequestFlow()
     {
         App::resetInstance();
@@ -60,7 +62,6 @@ class AppFlowTest extends TestCase
 
     public function run()
     {
-        echo "Running AppFlowTest... ";
         $this->testFullRequestFlow();
         $this->testMiddlewareFlow();
         $this->test404();

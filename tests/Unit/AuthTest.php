@@ -2,69 +2,42 @@
 
 namespace Tests\Unit;
 
-use Fastor\Auth\JWT;
+use Fastor\App;
+use Fastor\Attributes\Auth;
 use Fastor\Auth\ApiKey;
-use Fastor\Http\Request;
+use Fastor\Auth\Bearer;
+use Fastor\Testing\TestCase;
 
-class AuthTest
+class AuthTest extends TestCase
 {
-    private function createMockRequest(array $query = [], array $headers = [])
+    public function testBearer()
     {
-        $swooleMock = new class($query, $headers) {
-            public $get;
-            public $header;
-            public $server = ['request_method' => 'GET', 'request_uri' => '/'];
-            public function __construct($get, $header) {
-                $this->get = $get;
-                $this->header = $header;
-            }
-            public function rawContent() { return ''; }
-        };
-        return new Request($swooleMock);
+        $app = new App();
+        $app->registerDependency('auth', new Bearer());
+        $app->get('/me', fn(#[Auth] string $token) => ['token' => $token]);
+
+        // The token of one user must never be remembered for the next one.
+        $this->get('/me', ['Authorization' => 'Bearer alice'])->assertStatus(200)->assertJson(['token' => 'alice']);
+        $this->get('/me', ['Authorization' => 'Bearer bob'])->assertStatus(200)->assertJson(['token' => 'bob']);
+        $this->get('/me')->assertStatus(401);
+        $this->get('/me', ['Authorization' => 'Bearer '])->assertStatus(401);
     }
 
-    public function testJwtFlow()
+    public function testApiKey()
     {
-        $secret = "super_secret_key_that_is_long_enough_32kb";
-        $jwt = new JWT($secret);
-        
-        $payload = ['sub' => 123, 'name' => 'John'];
-        $token = $jwt->encode($payload);
-        
-        $decoded = $jwt->decode($token);
-        if ($decoded['sub'] !== 123) {
-            throw new \Exception("JWT Decode failed: sub mismatch");
-        }
+        $app = new App();
+        $app->provide('auth', new ApiKey('X-API-Key'));
+        $app->get('/key', fn(#[Auth] string $key) => ['key' => $key]);
 
-        $request = $this->createMockRequest([], ['authorization' => "Bearer $token"]);
-        $received = $jwt->handle($request);
-        if ($received['sub'] !== 123) {
-            throw new \Exception("JWT Handle failed to extract from request");
-        }
-    }
-
-    public function testApiKeyFlow()
-    {
-        $apiKey = new ApiKey('X-API-Key', 'header');
-        $request = $this->createMockRequest([], ['x-api-key' => 'secret-123']);
-        
-        $val = $apiKey->handle($request, 'secret-123');
-        if ($val !== 'secret-123') {
-            throw new \Exception("ApiKey Handle failed validation");
-        }
-
-        // Test callback
-        $val = $apiKey->handle($request, fn($k) => $k === 'secret-123');
-        if ($val !== 'secret-123') {
-            throw new \Exception("ApiKey Handle failed callback validation");
-        }
+        $this->get('/key', ['X-API-Key' => 's1'])->assertJson(['key' => 's1']);
+        $this->get('/key', ['X-API-Key' => 's2'])->assertJson(['key' => 's2']);
+        $this->get('/key')->assertStatus(401);
     }
 
     public function run()
     {
-        echo "Running AuthTest... ";
-        $this->testJwtFlow();
-        $this->testApiKeyFlow();
+        $this->testBearer();
+        $this->testApiKey();
         echo "PASSED\n";
     }
 }

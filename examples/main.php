@@ -1,22 +1,24 @@
 <?php
 
-$app = app();
+require __DIR__ . '/../vendor/autoload.php';
 
-class User {
+use Fastor\App;
+use Fastor\Validation\Attributes\Range;
+
+class User
+{
     public function __construct(
         public string $name,
-        public int $age
+        #[Range(0, 150)] public int $age,
     ) {}
 }
 
-$app->get('/', function() {
-    return ["message" => "Fastor Optimized!"];
-});
+$app = new App(title: 'Fastor example');
 
-$app->get('/user/{name}', function(string $name, int $age = 25) {
-    return new User($name, $age);
-});
+$app->get('/', fn() => ['message' => 'Hello from Fastor']);
 
-$app->post('/echo', function(User $user) {
-    return $user;
-});
+$app->get('/user/{name}', fn(string $name, int $age = 25) => new User($name, $age));
+
+$app->post('/echo', fn(User $user) => $user);
+
+$app->run();

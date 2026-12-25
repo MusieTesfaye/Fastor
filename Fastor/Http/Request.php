@@ -1,19 +1,30 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Http;
 
-use OpenSwoole\Http\Request as SwooleRequest;
+use Fastor\Exceptions\HttpException;
 
 class Request
 {
-    private $swooleRequest;
-    private ?array $json = null;
     public array $attributes = [];
+    /** @internal */
+    public readonly Scope $scope;
+    private ?array $json = null;
     private ?string $virtualRawContent = null;
+    private ?string $id = null;
 
-    public function __construct($swooleRequest)
+    /** @param object $raw The OpenSwoole or Swoole request. */
+    public function __construct(private readonly object $raw)
     {
-        $this->swooleRequest = $swooleRequest;
+        $this->scope = new Scope();
+    }
+
+    /** Unique id of this request, also found in the logs. */
+    public function id(): string
+    {
+        return $this->id ??= bin2hex(random_bytes(8));
     }
 
     public function getAttribute(string $name, mixed $default = null): mixed
@@ -27,85 +38,124 @@ class Request
         return $this;
     }
 
-    public function query(string $key, mixed $default = null): mixed
+    /** One query parameter, or all of them. */
+    public function query(?string $key = null, mixed $default = null): mixed
     {
-        return $this->swooleRequest->get[$key] ?? $default;
+        $query = $this->raw->get ?? [];
+        return $key === null ? $query : $query[$key] ?? $default;
     }
 
+    /** One form field, or all of them. */
     public function post(?string $key = null, mixed $default = null): mixed
     {
-        if ($key === null) return $this->swooleRequest->post ?? [];
-        return $this->swooleRequest->post[$key] ?? $default;
+        $post = $this->raw->post ?? [];
+        return $key === null ? $post : $post[$key] ?? $default;
+    }
+
+    /** One path parameter, or all of them. */
+    public function path(?string $key = null, mixed $default = null): mixed
+    {
+        $params = $this->scope->pathParams;
+        return $key === null ? $params : $params[$key] ?? $default;
     }
 
     public function header(string $key, mixed $default = null): mixed
     {
-        $key = strtolower($key);
-        return $this->swooleRequest->header[$key] ?? $default;
+        return $this->raw->header[strtolower($key)] ?? $default;
     }
 
     public function headers(): array
     {
-        return $this->swooleRequest->header;
+        return $this->raw->header ?? [];
     }
 
     public function cookie(string $key, mixed $default = null): mixed
     {
-        return $this->swooleRequest->cookie[$key] ?? $default;
+        return $this->raw->cookie[$key] ?? $default;
     }
 
     public function cookies(): array
     {
-        return $this->swooleRequest->cookie ?? [];
+        return $this->raw->cookie ?? [];
+    }
+
+    /** Uploaded files, in the shape of $_FILES. */
+    public function files(): array
+    {
+        return $this->raw->files ?? [];
     }
 
     public function json(): array
     {
         if ($this->json === null) {
             $raw = $this->rawContent();
-            if (empty($raw)) {
+            if ($raw === '') {
                 return [];
             }
-            $decoded = json_decode($raw, true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new \Fastor\Exceptions\HttpException(400, "Invalid JSON payload: " . json_last_error_msg());
+            try {
+                $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            } catch (\JsonException $e) {
+                throw new HttpException(400, 'Invalid JSON payload: ' . $e->getMessage());
             }
-            $this->json = $decoded ?: [];
+            if ($decoded !== null && !is_array($decoded)) {
+                throw new HttpException(400, 'Invalid JSON payload: expected an object or an array');
+            }
+            $this->json = $decoded ?? [];
         }
         return $this->json;
     }
 
-    public function method(): string
+    /** True when the body is a submitted form, whose values are all strings. */
+    public function isForm(): bool
     {
-        return $this->swooleRequest->server['request_method'];
+        return !empty($this->raw->post) && !str_contains((string) $this->header('content-type', ''), 'json');
     }
 
+    /** The decoded body: form fields or JSON. */
+    public function body(): array
+    {
+        return $this->isForm() ? $this->raw->post : $this->json();
+    }
+
+    public function method(): string
+    {
+        return $this->raw->server['request_method'];
+    }
+
+    /** Path of the request, without the query string. */
     public function uri(): string
     {
-        return $this->swooleRequest->server['request_uri'];
+        return $this->raw->server['request_uri'];
+    }
+
+    public function ip(): ?string
+    {
+        return $this->raw->server['remote_addr'] ?? null;
     }
 
     public function rawContent(): string
     {
-        return $this->virtualRawContent ?? $this->swooleRequest->rawContent() ?: '';
+        return $this->virtualRawContent ?? ($this->raw->rawContent() ?: '');
     }
 
     public function setVirtualRawContent(string $content): self
     {
         $this->virtualRawContent = $content;
+        $this->json = null;
         return $this;
     }
 
-    public function swoole()
+    /** The underlying OpenSwoole or Swoole request. */
+    public function swoole(): object
     {
-        return $this->swooleRequest;
+        return $this->raw;
     }
 
-    public function __get(string $name)
+    public function __get(string $name): mixed
     {
-        if ($name === 'get') return $this->swooleRequest->get;
-        if ($name === 'post') return $this->swooleRequest->post;
-        if ($name === 'header') return $this->swooleRequest->header;
-        return null;
+        return match ($name) {
+            'get', 'post', 'header' => $this->raw->$name,
+            default => null,
+        };
     }
 }

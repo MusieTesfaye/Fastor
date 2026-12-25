@@ -22,7 +22,6 @@ class CacheTest
         // Use reflection to check the internal adapter of Psr16Cache
         $ref = new \ReflectionClass(Psr16Cache::class);
         $poolProp = $ref->getProperty('pool');
-        $poolProp->setAccessible(true);
         $pool = $poolProp->getValue($cache);
 
         if (!($pool instanceof FilesystemAdapter)) {
@@ -75,13 +74,11 @@ class CacheTest
     {
         $ref = new \ReflectionClass(Psr16Cache::class);
         $poolProp = $ref->getProperty('pool');
-        $poolProp->setAccessible(true);
         return $poolProp->getValue($cache);
     }
 
     public function run()
     {
-        // echo "Running CacheTest... ";
         $this->testDefaultCacheIsFileBased();
         $this->testExpressiveSyntax();
         echo "PASSED\n";

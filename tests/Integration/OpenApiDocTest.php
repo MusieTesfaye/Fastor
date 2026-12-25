@@ -31,7 +31,6 @@ class OpenApiDocTest extends TestCase
 
     public function run()
     {
-        echo "Running OpenApiDocTest... ";
         $this->testOpenApiJsonGeneration();
         echo "PASSED\n";
     }

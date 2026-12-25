@@ -54,7 +54,6 @@ class MapperTest
 
     public function run()
     {
-        echo "Running MapperTest... ";
         $this->testSuccessfulMapping();
         $this->testValidationError();
         echo "PASSED\n";

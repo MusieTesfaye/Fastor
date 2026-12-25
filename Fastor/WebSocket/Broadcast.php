@@ -1,37 +1,42 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\WebSocket;
 
-use OpenSwoole\WebSocket\Server;
+use Fastor\Http\Json;
 
+/** Sends to WebSocket clients, whichever worker they are connected to. */
 class Broadcast
 {
-    private Server $server;
+    /** @param object|null $server Null outside of a server (tests): nobody is connected. */
+    public function __construct(private readonly ?object $server) {}
 
-    public function __construct(Server $server)
+    /** @internal */
+    public static function encode(mixed $data): string
     {
-        $this->server = $server;
+        return is_string($data) ? $data : Json::encode($data);
     }
 
-    /**
-     * Send a message to all connected clients.
-     */
+    /** Send a message to all connected clients. */
     public function all(mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
-        foreach ($this->server->connections as $fd) {
-            if ($this->server->isEstablished($fd)) {
-                $this->server->push($fd, $payload);
-            }
-        }
+        $this->except([], $data);
     }
 
-    /**
-     * Send a message to specific client IDs (FDs).
-     */
+    /** Send {"event": ..., "data": ...} to all connected clients. */
+    public function emit(string $event, mixed $data = null): void
+    {
+        $this->all(['event' => $event, 'data' => $data]);
+    }
+
+    /** Send a message to specific client IDs (FDs). */
     public function to(array $fds, mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
+        if ($this->server === null) {
+            return;
+        }
+        $payload = self::encode($data);
         foreach ($fds as $fd) {
             if ($this->server->isEstablished($fd)) {
                 $this->server->push($fd, $payload);
@@ -39,16 +44,18 @@ class Broadcast
         }
     }
 
-    /**
-     * Send a message to everyone except the specified FDs.
-     */
+    /** Send a message to everyone except the specified FDs. */
     public function except(array $excludeFds, mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
+        if ($this->server === null) {
+            return;
+        }
+        $fds = [];
         foreach ($this->server->connections as $fd) {
-            if (!in_array($fd, $excludeFds) && $this->server->isEstablished($fd)) {
-                $this->server->push($fd, $payload);
+            if (!in_array($fd, $excludeFds, true)) {
+                $fds[] = $fd;
             }
         }
+        $this->to($fds, $data);
     }
 }

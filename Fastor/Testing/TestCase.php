@@ -1,52 +1,51 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Testing;
 
 use Fastor\App;
 use Fastor\Http\Request;
-use OpenSwoole\Http\Request as SwooleRequest;
 
+/** Sends requests to the app without a server. */
 class TestCase
 {
-    // No longer caching App instance to avoid stale singleton issues in tests
-    
     protected function get(string $uri, array $headers = []): TestResponse
     {
         return $this->call('GET', $uri, [], $headers);
     }
 
+    /** Sent as a form, unless the Content-Type header says JSON. */
     protected function post(string $uri, array $data = [], array $headers = []): TestResponse
     {
         return $this->call('POST', $uri, $data, $headers);
     }
 
+    /** Send a JSON body. */
+    protected function json(string $method, string $uri, array $data = [], array $headers = []): TestResponse
+    {
+        return $this->call($method, $uri, $data, $headers + ['Content-Type' => 'application/json']);
+    }
+
+    /** Without a body, $data is added to the query string. */
     protected function call(string $method, string $uri, array $data = [], array $headers = []): TestResponse
     {
-        // Mock a Swoole Request
-        $swooleRequest = new SwooleRequest();
-        $swooleRequest->server = [
-            'request_method' => strtoupper($method),
-            'request_uri' => $uri,
-            'remote_addr' => '127.0.0.1'
-        ];
-        $swooleRequest->header = array_change_key_case($headers, CASE_LOWER);
-        
-        if (strtoupper($method) === 'POST' || strtoupper($method) === 'PUT') {
-            $swooleRequest->post = $data;
+        $headers = array_change_key_case($headers, CASE_LOWER);
+        $post = null;
+        $body = '';
+
+        if (in_array(strtoupper($method), ['GET', 'HEAD', 'OPTIONS'], true)) {
+            if ($data !== []) {
+                $uri .= (str_contains($uri, '?') ? '&' : '?') . http_build_query($data);
+            }
+        } elseif (str_contains($headers['content-type'] ?? '', 'json')) {
+            $body = json_encode($data, JSON_THROW_ON_ERROR);
         } else {
-            $swooleRequest->get = $data;
+            $post = $data;
         }
 
-        $request = new Request($swooleRequest);
-        
-        // Manual override for JSON data in virtual requests
-        if (!empty($data) && (isset($headers['Content-Type']) && $headers['Content-Type'] === 'application/json')) {
-            $request->setVirtualRawContent(json_encode($data));
-        }
-
-        $app = App::getInstance();
-        $response = $app->handleVirtualRequest($request);
-        
-        return new TestResponse($response);
+        return new TestResponse(App::getInstance()->handleVirtualRequest(
+            new Request(new RawRequest($method, $uri, $headers, $post, $body))
+        ));
     }
 }

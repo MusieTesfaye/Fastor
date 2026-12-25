@@ -1,266 +1,351 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor;
 
-use ReflectionFunction;
-use ReflectionMethod;
-use ReflectionParameter;
-use ReflectionNamedType;
+use Fastor\Auth\SecurityScheme;
+use Fastor\Routing\Endpoint;
+use Fastor\Routing\Parameter;
+use Fastor\Routing\Source;
+use Fastor\Validation\Constraint;
+use Fastor\Validation\DescribesSchema;
+use FastRoute\RouteParser\Std;
 
+/** Documents the same Parameter lists that handle requests, so the two cannot disagree. */
 class OpenApiGenerator
 {
-    public function generate(array $routes): array
+    /** @var array<string, array> */
+    private array $schemas = [];
+    /** @var array<class-string, string> */
+    private array $names = [];
+    /** @var array<string, array> */
+    private array $securitySchemes = [];
+
+    public function __construct(
+        private readonly Container $container,
+        private readonly string $title = 'Fastor API',
+        private readonly string $version = '0.1.0',
+        private readonly string $description = '',
+    ) {}
+
+    /** @param iterable<Endpoint> $endpoints */
+    public function generate(iterable $endpoints): array
     {
         $paths = [];
-        $components = ['schemas' => []];
-
-        foreach ($routes as $route) {
-            $path = $route['path'];
-            if (in_array($path, ['/openapi.json', '/docs'], true)) {
+        foreach ($endpoints as $endpoint) {
+            if ($endpoint->options['hidden'] ?? false) {
                 continue;
             }
-
-            $method = strtolower($route['method']);
-            $handler = $route['handler'];
-            $options = $route['options'] ?? [];
-            
-            $reflection = $this->getReflection($handler);
-            $parameters = [];
-            $requestBody = null;
-            $responseSchema = null;
-            $tags = [];
-            $security = null;
-
-            // Extract Tags explicitly if provided
-            foreach ($reflection->getAttributes() as $attr) {
-                if ($attr->getName() === 'Fastor\\Attributes\\Tag' || $attr->getShortName() === 'Tag') {
-                    $tags[] = $attr->getArguments()[0];
-                }
-            }
-
-            if (isset($options['response_model'])) {
-                $responseModel = $options['response_model'];
-                $schemaName = (new \ReflectionClass($responseModel))->getShortName();
-                $responseSchema = ['$ref' => "#/components/schemas/$schemaName"];
-                $this->addSchema($components['schemas'], $responseModel);
-                if (empty($tags)) {
-                    $tags[] = str_replace(['Schema', 'Create', 'Update', 'Read'], '', $schemaName);
-                }
-            }
-
-            foreach ($reflection->getParameters() as $parameter) {
-                $type = $parameter->getType();
-                $typeName = $type instanceof ReflectionNamedType ? $type->getName() : null;
-
-                // Check for Auth attribute or specific Auth drivers
-                $isAuth = false;
-                foreach ($parameter->getAttributes() as $attr) {
-                    if ($attr->getName() === 'Fastor\\Attributes\\Auth' || $attr->getShortName() === 'Auth') {
-                        $isAuth = true;
+            // A path with optional segments is several paths in OpenAPI.
+            foreach (new Std()->parse($endpoint->path) as $variant) {
+                $path = '';
+                $pathParams = [];
+                foreach ($variant as $part) {
+                    $path .= is_array($part) ? '{' . $part[0] . '}' : $part;
+                    if (is_array($part)) {
+                        $pathParams[$part[0]] = $part[1];
                     }
                 }
-
-                if ($isAuth || $typeName === 'Fastor\Auth\JWT') {
-                    $security = [['BearerAuth' => []]];
-                    $components['securitySchemes']['BearerAuth'] = [
-                        'type' => 'http',
-                        'scheme' => 'bearer',
-                        'bearerFormat' => 'JWT'
-                    ];
-                } elseif ($typeName === 'Fastor\Auth\ApiKey') {
-                    $security = [['ApiKeyAuth' => []]];
-                    $components['securitySchemes']['ApiKeyAuth'] = [
-                        'type' => 'apiKey',
-                        'in' => 'header',
-                        'name' => 'X-API-Key'
-                    ];
-                }
-
-                if (!$type instanceof ReflectionNamedType) continue;
-
-                $typeName = $type->getName();
-
-                // Path variables
-                if (str_contains($path, '{' . $parameter->getName() . '}')) {
-                    $parameters[] = [
-                        'name' => $parameter->getName(),
-                        'in' => 'path',
-                        'required' => true,
-                        'schema' => ['type' => $this->mapTypeName($typeName)]
-                    ];
-                    continue;
-                }
-
-                // Special Fastor objects (Request, Response)
-                if ($typeName === 'Fastor\Http\Request' || $typeName === 'Fastor\Http\Response' || $typeName === 'Fastor\App' || str_starts_with($typeName, 'Fastor\WebSocket\\')) {
-                    continue;
-                }
-
-                // DTOs (classes) become requestBody
-                if (class_exists($typeName) && !str_starts_with($typeName, 'OpenSwoole\\') && !str_starts_with($typeName, 'Fastor\\')) {
-                    $schemaName = (new \ReflectionClass($typeName))->getShortName();
-                    $requestBody = [
-                        'content' => [
-                            'application/json' => [
-                                'schema' => ['$ref' => "#/components/schemas/$schemaName"]
-                            ]
-                        ]
-                    ];
-                    $this->addSchema($components['schemas'], $typeName);
-                    if (empty($tags)) {
-                        $tags[] = str_replace(['Schema', 'Create', 'Update', 'Read'], '', $schemaName);
-                    }
-                    continue;
-                }
-
-                // Primitives become Query parameters
-                if (in_array($typeName, ['int', 'float', 'string', 'bool', 'mixed'])) {
-                    $parameters[] = [
-                        'name' => $parameter->getName(),
-                        'in' => 'query',
-                        'required' => !$parameter->allowsNull() && !$parameter->isDefaultValueAvailable(),
-                        'schema' => ['type' => $this->mapTypeName($typeName)]
-                    ];
-                    continue;
-                }
+                $paths[$path][strtolower($endpoint->method)] = $this->operation($endpoint, $path, $pathParams);
             }
-
-            if (empty($tags)) {
-                $tags = ['default'];
-            }
-
-            $routeData = [
-                'summary' => $path,
-                'tags' => array_unique($tags),
-                'parameters' => $parameters,
-                'responses' => [
-                    '200' => [
-                        'description' => 'Successful Response',
-                        'content' => $responseSchema ? [
-                            'application/json' => [
-                                'schema' => $responseSchema
-                            ]
-                        ] : [
-                            'application/json' => [
-                                'schema' => ['type' => 'object']
-                            ]
-                        ]
-                    ]
-                ]
-            ];
-
-            if ($requestBody) {
-                $routeData['requestBody'] = $requestBody;
-            }
-
-            if ($security) {
-                $routeData['security'] = $security;
-            }
-
-            $pathKey = preg_replace('/:[^\/]+/', '{$1}', $path); // Convert FastRoute to OpenAPI
-            $paths[$pathKey][$method] = $routeData;
         }
+
+        $components = array_filter(['schemas' => $this->schemas, 'securitySchemes' => $this->securitySchemes]);
 
         return [
-            'openapi' => '3.0.0',
-            'info' => [
-                'title' => 'Fastor API',
-                'version' => '0.1.0'
-            ],
-            'paths' => $paths,
-            'components' => $components
-        ];
+            'openapi' => '3.1.0',
+            'info' => array_filter([
+                'title' => $this->title,
+                'version' => $this->version,
+                'description' => $this->description,
+            ], static fn(string $text) => $text !== ''),
+            'paths' => $paths === [] ? new \stdClass() : $paths,
+        ] + ($components === [] ? [] : ['components' => $components]);
     }
 
-    private function getReflection($handler): \ReflectionFunctionAbstract
+    /** @param array<string, string> $pathParams Name => regular expression. */
+    private function operation(Endpoint $endpoint, string $path, array $pathParams): array
     {
-        if (is_callable($handler) && !is_string($handler) && !is_array($handler)) {
-            return new ReflectionFunction($handler);
+        $options = $endpoint->options;
+        $operation = ['summary' => $options['summary'] ?? $path];
+
+        $tags = $options['tags'] ?? [];
+        foreach ($endpoint->reflection->getAttributes(Attributes\Tag::class) as $attribute) {
+            $tags[] = $attribute->newInstance()->name;
         }
-        if (is_array($handler)) {
-            return new ReflectionMethod($handler[0], $handler[1]);
+        if ($tags !== []) {
+            $operation['tags'] = array_values(array_unique($tags));
         }
-        if (is_string($handler) && str_contains($handler, '@')) {
-            [$class, $method] = explode('@', $handler);
-            return new ReflectionMethod($class, $method);
+        if (preg_match('~^/\*\*\s*\n?\s*\*?\s*([^@\s*].*?)\s*(\*/|$)~m', (string) $endpoint->reflection->getDocComment(), $match)) {
+            $operation['description'] = $match[1];
         }
-        throw new \Exception('Could not reflect handler');
+
+        $parameters = [];
+        $security = [];
+        $body = null;
+        $this->collect($endpoint->params, $pathParams, $parameters, $body, $security);
+        foreach ($pathParams as $name => $_) {
+            $parameters["path:$name"] ??= ['name' => $name, 'in' => 'path', 'required' => true, 'schema' => ['type' => 'string']];
+        }
+        if ($parameters !== []) {
+            $operation['parameters'] = array_values($parameters);
+        }
+        if ($body !== null) {
+            $operation['requestBody'] = $body;
+        }
+
+        $status = $options['status'] ?? 200;
+        $response = ['description' => 'Successful Response'];
+        if ($status !== 204) {
+            $response['content']['application/json']['schema'] = $this->responseSchema($endpoint);
+        }
+        $operation['responses'][(string) $status] = $response;
+        if ($parameters !== [] || $body !== null) {
+            $operation['responses']['422'] = [
+                'description' => 'Validation Error',
+                'content' => ['application/json' => ['schema' => $this->errorSchema()]],
+            ];
+        }
+        if ($security !== []) {
+            $operation['security'] = [$security];
+        }
+
+        return $operation;
     }
 
-    private function mapType(\ReflectionType $type, array &$schemas): array
+    /** @param list<Parameter> $params */
+    private function collect(array $params, array $pathParams, array &$parameters, ?array &$body, array &$security): void
+    {
+        foreach ($params as $param) {
+            switch ($param->source) {
+                case Source::Dependency:
+                case Source::Service:
+                    $factory = $this->container->factory($param->key);
+                    if ($factory instanceof SecurityScheme) {
+                        foreach ($factory->securityScheme() as $name => $scheme) {
+                            $this->securitySchemes[$name] = $scheme;
+                            $security[$name] = [];
+                        }
+                    }
+                    if ($factory !== null || str_ends_with($param->key, '::__invoke')) {
+                        $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security);
+                    }
+                    break;
+
+                case Source::Body:
+                    $body = [
+                        'required' => $param->isRequired(),
+                        'content' => ['application/json' => ['schema' => $param->signature === null
+                            ? ($param->type === 'array' ? new \stdClass() : ['type' => 'object'])
+                            : $this->signatureSchema($param->signature)]],
+                    ];
+                    break;
+
+                case Source::QueryObject:
+                    $schema = $this->classSchema(new \ReflectionClass($param->signature));
+                    foreach ($schema['properties'] as $name => $property) {
+                        $parameters["query:$name"] = [
+                            'name' => $name,
+                            'in' => 'query',
+                            'required' => in_array($name, $schema['required'] ?? [], true),
+                            'schema' => $property,
+                        ];
+                    }
+                    break;
+
+                case Source::Path:
+                case Source::Query:
+                case Source::PathOrQuery:
+                case Source::Header:
+                case Source::Cookie:
+                    $in = $param->source === Source::PathOrQuery
+                        ? (isset($pathParams[$param->key]) ? 'path' : 'query')
+                        : $param->location();
+                    if ($in === 'path' && !isset($pathParams[$param->key])) {
+                        break; // Optional segment that this variant of the path does not have.
+                    }
+                    $isList = $param->type === 'array' && $in === 'query';
+                    $schema = $this->constrain($this->typeSchema($param->type ?? 'mixed'), $param->constraints);
+                    if ($in === 'path' && $pathParams[$param->key] !== '[^/]+' && ($schema['type'] ?? '') === 'string') {
+                        $schema['pattern'] = '^' . $pathParams[$param->key] . '$';
+                    }
+                    if ($param->hasDefault && $param->default !== null) {
+                        $schema['default'] = $param->default;
+                    }
+                    $parameters["$in:{$param->key}"] = [
+                        'name' => $isList ? $param->key . '[]' : $param->key,
+                        'in' => $in,
+                        'required' => $in === 'path' || $param->isRequired(),
+                        'schema' => $schema,
+                    ];
+                    break;
+            }
+        }
+    }
+
+    private function responseSchema(Endpoint $endpoint): array|\stdClass
+    {
+        if ($endpoint->responseModel !== null) {
+            return $this->signatureSchema($endpoint->responseModel);
+        }
+        $type = $endpoint->reflection->getReturnType();
+        if ($type === null || ($type instanceof \ReflectionNamedType
+            && (str_starts_with($type->getName(), 'Fastor\\') || in_array($type->getName(), ['array', 'mixed', 'void', 'never', 'Generator'], true)))) {
+            return new \stdClass();
+        }
+
+        return $this->schemaOf($type) ?: new \stdClass();
+    }
+
+    private function signatureSchema(string $signature): array
+    {
+        if (preg_match('/^(?:list|array)<\s*(?:(?:int|string|array-key)\s*,\s*)?(.+?)\s*>$/', $signature, $match)) {
+            return ['type' => 'array', 'items' => $this->signatureSchema($match[1])];
+        }
+
+        return $this->typeSchema($signature);
+    }
+
+    private function schemaOf(\ReflectionType $type): array
     {
         if ($type instanceof \ReflectionNamedType) {
-            $typeName = $type->getName();
-            if (class_exists($typeName) && !str_starts_with($typeName, 'Fastor\\') && !str_starts_with($typeName, 'OpenSwoole\\')) {
-                $schemaName = (new \ReflectionClass($typeName))->getShortName();
-                $this->addSchema($schemas, $typeName);
-                return ['$ref' => "#/components/schemas/$schemaName"];
+            $schema = $this->typeSchema($type->getName());
+            if (!$type->allowsNull() || $schema === [] || $type->getName() === 'null') {
+                return $schema;
             }
-            return ['type' => $this->mapTypeName($typeName)];
+            if (isset($schema['type']) && !isset($schema['enum'])) {
+                return ['type' => [$schema['type'], 'null']] + $schema;
+            }
+            return ['anyOf' => [$schema, ['type' => 'null']]];
         }
-
         if ($type instanceof \ReflectionUnionType) {
-            $types = [];
-            foreach ($type->getTypes() as $unionType) {
-                $types[] = $this->mapType($unionType, $schemas);
-            }
-            return ['anyOf' => $types];
+            return ['anyOf' => array_map($this->schemaOf(...), $type->getTypes())];
         }
 
-        return ['type' => 'string'];
+        return [];
     }
 
-    private function mapTypeName(string $type): string
+    private function typeSchema(string $type): array
     {
-        return match ($type) {
-            'int' => 'integer',
-            'float' => 'number',
-            'bool' => 'boolean',
-            'array' => 'array',
-            default => 'string',
+        $type = ltrim($type, '\\');
+
+        return match (true) {
+            $type === 'int' => ['type' => 'integer'],
+            $type === 'float' => ['type' => 'number'],
+            $type === 'string' => ['type' => 'string'],
+            in_array($type, ['bool', 'true', 'false'], true) => ['type' => 'boolean'],
+            in_array($type, ['array', 'iterable'], true) => ['type' => 'array', 'items' => new \stdClass()],
+            $type === 'null' => ['type' => 'null'],
+            is_a($type, \DateTimeInterface::class, true) => ['type' => 'string', 'format' => 'date-time'],
+            is_subclass_of($type, \BackedEnum::class) => [
+                'type' => (string) new \ReflectionEnum($type)->getBackingType() === 'int' ? 'integer' : 'string',
+                'enum' => array_column($type::cases(), 'value'),
+            ],
+            class_exists($type) && !new \ReflectionClass($type)->isInternal() => $this->reference($type),
+            default => [],
         };
     }
 
-    private function addSchema(array &$schemas, string $className): void
+    /** @param list<Constraint> $constraints */
+    private function constrain(array $schema, array $constraints): array
     {
-        if (str_starts_with($className, 'Fastor\\')) return;
-        
-        $reflection = new \ReflectionClass($className);
-        $schemaName = $reflection->getShortName();
-        
-        if (isset($schemas[$schemaName])) return;
+        $type = is_array($schema['type'] ?? null) ? $schema['type'][0] : $schema['type'] ?? '';
+        foreach ($constraints as $constraint) {
+            if ($constraint instanceof DescribesSchema) {
+                $schema = $constraint->schema($type) + $schema;
+            }
+        }
 
+        return $schema;
+    }
+
+    private function reference(string $class): array
+    {
+        $reflection = new \ReflectionClass($class);
+        $class = $reflection->getName();
+        if (!isset($this->names[$class])) {
+            // Two classes may have the same short name in different namespaces.
+            $name = $reflection->getShortName();
+            if (isset($this->schemas[$name])) {
+                $name = str_replace('\\', '.', $class);
+            }
+            $this->names[$class] = $name;
+            $this->schemas[$name] = []; // Reserved, so a class can refer to itself.
+            $this->schemas[$name] = $this->classSchema($reflection);
+        }
+
+        return ['$ref' => '#/components/schemas/' . $this->names[$class]];
+    }
+
+    private function classSchema(\ReflectionClass $class): array
+    {
         $properties = [];
         $required = [];
-
-        $constructor = $reflection->getConstructor();
-        if ($constructor) {
-            foreach ($constructor->getParameters() as $param) {
-                $type = $param->getType();
-                if ($type) {
-                    $properties[$param->getName()] = $this->mapType($type, $schemas);
-                    if (!$param->isOptional()) {
-                        $required[] = $param->getName();
-                    }
-                }
+        $constructor = $class->getConstructor();
+        foreach ($constructor?->getParameters() ?? $class->getProperties(\ReflectionProperty::IS_PUBLIC) as $field) {
+            if ($field instanceof \ReflectionProperty && $field->isStatic()) {
+                continue;
             }
+            $name = $field->getName();
+            $optional = $field instanceof \ReflectionProperty ? $field->hasDefaultValue() : $field->isOptional();
+            $property = $class->hasProperty($name) ? $class->getProperty($name) : null;
+
+            $schema = $field->getType() === null ? [] : $this->schemaOf($field->getType());
+            $item = $this->documentedItem($class, $name, $property, $constructor);
+            if ($item !== null && isset($schema['items'])) {
+                $schema['items'] = $this->typeSchema($item) ?: new \stdClass();
+            }
+            $schema = $this->constrain($schema, array_map(
+                static fn(\ReflectionAttribute $attribute) => $attribute->newInstance(),
+                ($property ?? $field)->getAttributes(Constraint::class, \ReflectionAttribute::IS_INSTANCEOF)
+            ));
+            if ($optional) {
+                $default = $field->getDefaultValue();
+                if (is_scalar($default) || $default instanceof \BackedEnum) {
+                    $schema['default'] = $default;
+                }
+            } else {
+                $required[] = $name;
+            }
+            $properties[$name] = $schema === [] ? new \stdClass() : $schema;
         }
 
-        foreach ($reflection->getProperties() as $prop) {
-            if (isset($properties[$prop->getName()])) continue;
-            $type = $prop->getType();
-            if ($type) {
-                $properties[$prop->getName()] = $this->mapType($type, $schemas);
-                if (!$type->allowsNull() && !$prop->hasDefaultValue()) {
-                    $required[] = $prop->getName();
-                }
-            }
-        }
+        return ['type' => 'object', 'properties' => $properties === [] ? new \stdClass() : $properties]
+            + ($required === [] ? [] : ['required' => $required]);
+    }
 
-        $schemas[$schemaName] = [
+    /** The Foo of a documented list<Foo>, array<Foo> or Foo[]. */
+    private function documentedItem(\ReflectionClass $class, string $name, ?\ReflectionProperty $property, ?\ReflectionMethod $constructor): ?string
+    {
+        $type = '(?:(?:non-empty-)?(?:list|array)<(?:[\w-]+\s*,\s*)?([\w\\\\]+)>|([\w\\\\]+)\[\])';
+        if (!preg_match("/@var\s+(?:\?|null\|)?$type/", (string) $property?->getDocComment(), $match)
+            && !preg_match("/@param\s+(?:\?|null\|)?$type(?:\|null)?\s+\\\$$name\b/", (string) $constructor?->getDocComment(), $match)) {
+            return null;
+        }
+        $item = $match[1] !== '' ? $match[1] : $match[2];
+        $sameNamespace = $class->getNamespaceName() . '\\' . $item;
+
+        return class_exists($sameNamespace) || enum_exists($sameNamespace) ? $sameNamespace : $item;
+    }
+
+    private function errorSchema(): array
+    {
+        $this->schemas['ValidationError'] ??= [
             'type' => 'object',
-            'properties' => $properties,
-            'required' => array_unique($required)
+            'properties' => [
+                'error' => ['type' => 'string'],
+                'details' => ['type' => 'array', 'items' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'in' => ['type' => 'string', 'enum' => ['path', 'query', 'header', 'cookie', 'body']],
+                        'path' => ['type' => 'string'],
+                        'message' => ['type' => 'string'],
+                    ],
+                ]],
+            ],
         ];
+
+        return ['$ref' => '#/components/schemas/ValidationError'];
     }
 }
