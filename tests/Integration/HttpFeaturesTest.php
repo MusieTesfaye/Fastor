@@ -97,7 +97,7 @@ class HttpFeaturesTest extends TestCase
         $this->same('https://a.test', $response->getHeader('access-control-allow-origin'));
         $this->same('nosniff', $response->getHeader('x-content-type-options'));
         $this->same(null, $this->get('/boom', ['Origin' => 'https://evil.test'])->response()->getHeader('access-control-allow-origin'));
-        $this->call('OPTIONS', '/boom', [], ['Origin' => 'https://a.test'])->assertStatus(204);
+        $this->call('OPTIONS', '/boom', ['Origin' => 'https://a.test', 'Access-Control-Request-Method' => 'GET'])->assertStatus(204);
         $this->get('/stop')->assertStatus(403);
     }
 

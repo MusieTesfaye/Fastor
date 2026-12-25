@@ -64,6 +64,14 @@ final class Engine
         return new $class($host, $port, self::PROCESS_MODE, self::SOCK_TCP);
     }
 
+    /** Replace the current worker once its running requests are done. */
+    public static function stopWorker(object $server): void
+    {
+        // OpenSwoole has to be told to wait. Swoole does so with reload_async, and rejects the argument.
+        $canWait = new \ReflectionMethod($server, 'stop')->getNumberOfParameters() > 1;
+        $canWait ? $server->stop($server->worker_id, true) : $server->stop($server->worker_id);
+    }
+
     /** Make blocking PHP I/O (streams, curl, mysqlnd, sleep...) yield to other coroutines. */
     public static function enableHooks(): void
     {

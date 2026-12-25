@@ -306,7 +306,11 @@ final class Kernel
             try {
                 $result = $handler($e, $request);
                 if (!$response->hasStatus()) {
-                    $response->status($e instanceof HttpException ? $e->getCode() : 500);
+                    $response->status(match (true) {
+                        $e instanceof HttpException => $e->getCode(),
+                        $e instanceof ValidationException => 422,
+                        default => 500,
+                    });
                 }
                 return $result instanceof Response ? $result : $response->json($result);
             } catch (\Throwable $e) {

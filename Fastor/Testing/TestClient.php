@@ -55,12 +55,49 @@ final class TestClient
         );
     }
 
-    public function request(string $method, string $uri, ?array $form = null, string $body = '', array $headers = []): TestResponse
+    /**
+     * Send a form with files. They are copied, so the app can move them.
+     *
+     * @param array<string, string|list<string>> $files Field => path, or several paths.
+     */
+    public function upload(string $uri, array $files, array $form = [], array $headers = [], string $method = 'POST'): TestResponse
+    {
+        $copies = [];
+        $copy = static function (string $path) use (&$copies): array {
+            if (!is_file($path)) {
+                throw new \InvalidArgumentException("$path is not a file");
+            }
+            $copies[] = $temporary = (string) tempnam(sys_get_temp_dir(), 'fastor');
+            copy($path, $temporary);
+
+            return [
+                'name' => basename($path),
+                'type' => 'application/octet-stream',
+                'tmp_name' => $temporary,
+                'error' => UPLOAD_ERR_OK,
+                'size' => (int) filesize($path),
+            ];
+        };
+        try {
+            return $this->request(
+                $method,
+                $uri,
+                $form,
+                headers: $headers + ['Content-Type' => 'multipart/form-data; boundary=test'],
+                files: array_map(static fn(string|array $path) => is_array($path) ? array_map($copy, $path) : $copy($path), $files),
+            );
+        } finally {
+            array_map(static fn(string $path) => is_file($path) && unlink($path), $copies);
+        }
+    }
+
+    /** @param array<string, array> $files In the shape of Request::files(). */
+    public function request(string $method, string $uri, ?array $form = null, string $body = '', array $headers = [], array $files = []): TestResponse
     {
         $this->app->boot(); // Mistakes in the app are exceptions here, not a response with status 500.
         $response = new Response(new RawResponse());
         $this->app->handle(
-            new Request(new RawRequest($method, $uri, array_change_key_case($headers, CASE_LOWER), $form, $body)),
+            new Request(new RawRequest($method, $uri, array_change_key_case($headers, CASE_LOWER), $form, $body, $files)),
             $response
         );
 

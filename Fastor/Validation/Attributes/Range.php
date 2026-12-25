@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 namespace Fastor\Validation\Attributes;
 
+use Fastor\Http\UploadedFile;
 use Fastor\Validation\Constraint;
 use Fastor\Validation\DescribesSchema;
 
-/** Limits a number, the length of a string, or the number of items in a list. */
+/** Limits a number, the length of a string, the number of items in a list, or the bytes of a file. */
 #[\Attribute(\Attribute::TARGET_PROPERTY | \Attribute::TARGET_PARAMETER)]
 class Range implements Constraint, DescribesSchema
 {
@@ -21,6 +22,7 @@ class Range implements Constraint, DescribesSchema
         [$size, $unit] = match (true) {
             is_string($value) => [mb_strlen($value), ' characters'],
             is_array($value) => [count($value), ' items'],
+            $value instanceof UploadedFile => [$value->size, ' bytes'],
             default => [$value, ''],
         };
         $tooSmall = $this->min !== null && $size < $this->min;

@@ -12,27 +12,14 @@ set_error_handler(static function (int $level, string $message, string $file, in
 
 echo "--- FASTOR COMPREHENSIVE TEST SUITE ---\n\n";
 
-$tests = [
-    // Unit Tests
-    \Tests\Unit\RouterTest::class,
-    \Tests\Unit\MapperTest::class,
-    \Tests\Unit\ParameterResolverTest::class,
-    \Tests\Unit\AuthTest::class,
-    \Tests\Unit\HydratorTest::class,
-    \Tests\Unit\DependencyTest::class,
-    \Tests\Unit\ReviewTest::class,
-
-    // Integration Tests
-    \Tests\Integration\AppFlowTest::class,
-    \Tests\Integration\HttpFeaturesTest::class,
-    \Tests\Integration\OpenApiDocTest::class,
-    \Tests\Integration\SocialHubTest::class,
-];
-
-// Ensure we load the test files manually since our autoloader might be configured for Fastor/ only
-foreach (glob(__DIR__ . '/Unit/*.php') as $filename) require_once $filename;
-foreach (glob(__DIR__ . '/Integration/*.php') as $filename) require_once $filename;
-
+// Every *Test.php runs, so that none can be forgotten in a list.
+$tests = [];
+foreach (['Unit', 'Integration'] as $suite) {
+    foreach (glob(__DIR__ . "/$suite/*Test.php") as $file) {
+        require_once $file;
+        $tests[] = "Tests\\$suite\\" . basename($file, '.php');
+    }
+}
 
 $failCount = 0;
 foreach ($tests as $testClass) {

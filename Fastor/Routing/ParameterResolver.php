@@ -9,6 +9,7 @@ use Fastor\BackgroundTasks;
 use Fastor\DependencyInjection\Container;
 use Fastor\Exceptions\ValidationException;
 use Fastor\Http\Request;
+use Fastor\Http\UploadedFile;
 use Fastor\Validation\Mapper;
 use Fastor\WebSocket\Broadcast;
 
@@ -80,9 +81,11 @@ final class ParameterResolver
             }
 
             try {
-                $args[] = $param->source === Source::Body || $param->source === Source::QueryObject
-                    ? $this->resolveObject($param, $request)
-                    : $this->resolveScalar($param, $request);
+                $args[] = match ($param->source) {
+                    Source::Body, Source::QueryObject => $this->resolveObject($param, $request),
+                    Source::File => $this->resolveFile($param, $request),
+                    default => $this->resolveScalar($param, $request),
+                };
             } catch (ValidationException $e) {
                 foreach ($e->getErrors() as $error) {
                     $errors[] = ['in' => $param->location()] + $error;
@@ -105,7 +108,7 @@ final class ParameterResolver
             throw new ValidationException([['path' => '', 'message' => 'Must be valid UTF-8']]);
         }
 
-        if ($data === [] && $isBody && !$param->isRequired() && $request->rawContent() === '') {
+        if ($data === [] && $isBody && !$param->isRequired() && ($request->isForm() || $request->rawContent() === '')) {
             return $param->default;
         }
         if ($param->signature === null) {
@@ -117,6 +120,27 @@ final class ParameterResolver
         $this->validate($param, $value);
 
         return $value;
+    }
+
+    private function resolveFile(Parameter $param, Request $request): ?UploadedFile
+    {
+        $files = $request->uploads($param->key);
+        if (count($files) > 1) {
+            throw new ValidationException([['path' => $param->key, 'message' => 'Must be a single file']]);
+        }
+        // Browsers send an empty entry for a file input that was left empty.
+        $file = $files[0] ?? null;
+        if ($file === null || $file->error === UPLOAD_ERR_NO_FILE) {
+            return $param->isRequired()
+                ? throw new ValidationException([['path' => $param->key, 'message' => 'This file is required']])
+                : null;
+        }
+        if ($file->error !== UPLOAD_ERR_OK) {
+            throw new ValidationException([['path' => $param->key, 'message' => 'The upload failed']]);
+        }
+        $this->validate($param, $file);
+
+        return $file;
     }
 
     private function resolveScalar(Parameter $param, Request $request): mixed

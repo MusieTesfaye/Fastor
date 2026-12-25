@@ -17,6 +17,7 @@ use Fastor\DependencyInjection\Definition;
 use Fastor\Depends\Depends;
 use Fastor\Http\Request;
 use Fastor\Http\Response;
+use Fastor\Http\UploadedFile;
 use Fastor\Runtime\Engine;
 use Fastor\Validation\Constraint;
 use Fastor\WebSocket\Broadcast;
@@ -187,6 +188,12 @@ final class ParameterCompiler
     {
         if (isset(self::SPECIAL[$type])) {
             return $make(self::SPECIAL[$type]);
+        }
+        if ($type === UploadedFile::class) {
+            if ($method !== null && !in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
+                throw new \LogicException("\${$param->getName()} is an uploaded file, which needs POST, PUT or PATCH.");
+            }
+            return $make(Source::File);
         }
         if ($this->container->has($type)) {
             return $make(Source::Service, $type);

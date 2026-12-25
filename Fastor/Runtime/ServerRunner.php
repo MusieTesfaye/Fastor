@@ -166,7 +166,7 @@ final class ServerRunner
         if (memory_get_usage() >= $this->memoryLimit) {
             $this->logger->warning(sprintf('Worker uses %d MB and will be replaced', memory_get_usage() >> 20));
             $this->memoryLimit = PHP_INT_MAX;
-            $this->server->stop($this->server->worker_id, true);
+            Engine::stopWorker($this->server);
         }
     }
 }

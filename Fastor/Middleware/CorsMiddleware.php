@@ -17,7 +17,7 @@ class CorsMiddleware
      */
     public function __construct(array $options = [])
     {
-        $this->config = $options + [
+        $config = $options + [
             'allow_origin' => '*',
             'allow_methods' => 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
             'allow_headers' => 'Content-Type, Authorization, X-Requested-With',
@@ -25,14 +25,19 @@ class CorsMiddleware
             'expose_headers' => '',
             'max_age' => 86400,
         ];
-        if ($this->config['allow_credentials'] && $this->config['allow_origin'] === '*') {
+        if (in_array('*', (array) $config['allow_origin'], true)) {
+            $config['allow_origin'] = '*';
+        }
+        $this->config = $config;
+        if ($config['allow_credentials'] && $config['allow_origin'] === '*') {
             throw new \InvalidArgumentException('CORS: allow_credentials needs a list of allowed origins, not "*"');
         }
     }
 
     public function __invoke(Request $request, callable $next): mixed
     {
-        if ($request->method() === 'OPTIONS') {
+        // Only browsers asking for permission. Any other OPTIONS request is for the app.
+        if ($request->method() === 'OPTIONS' && $request->header('access-control-request-method') !== null) {
             $response = $request->scope->response->status(204)->end();
             $response
                 ->header('Access-Control-Allow-Methods', $this->config['allow_methods'])

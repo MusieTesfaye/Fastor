@@ -11,6 +11,7 @@ use Fastor\BackgroundTasks;
 use Fastor\Exceptions\HttpException;
 use Fastor\Http\Request;
 use Fastor\Http\Response;
+use Fastor\Http\UploadedFile;
 use Fastor\Runtime\Pool;
 use Fastor\WebSocket\Broadcast;
 use Fastor\WebSocket\Connection;
@@ -73,11 +74,19 @@ $app->get('/endless', function () {
 });
 $app->get('/file', fn(Response $response) => $response->file(__FILE__, 'text/plain'));
 $app->get('/cookie', fn(Response $response) => $response->cookie('a', 'b', path: '/')->json(1));
-$app->get('/leak', function () { Leak::$data[] = str_repeat('x', 100_000); return ['pid' => getmypid()]; });
+$app->get('/leak', function (int $wait = 0) {
+    Leak::$data[] = str_repeat('x', 100_000);
+    usleep($wait * 1000); // Still running when another request has its worker replaced.
+    return ['pid' => getmypid()];
+});
+$app->onShutdown(function () { file_put_contents(env('TEST_FILE'), "shutdown\n", FILE_APPEND); });
 $app->get('/memory', fn() => ['pid' => getmypid(), 'bytes' => memory_get_usage()]);
 
 $app->get('/slow', function () { usleep(3_500_000); return 'slow'; });
 $app->get('/cut', function () { yield 'a'; usleep(1000); throw new Exception('x'); });
+$app->post('/upload', fn(UploadedFile $file, Request $request) => [
+    'name' => $file->name, 'size' => $file->size, 'hash' => md5($file->contents()), 'many' => count($request->uploads('many')),
+]);
 $app->post('/raw', fn(Request $request) => count($request->json()));
 
 /** Slow to create, and must exist once per worker. */

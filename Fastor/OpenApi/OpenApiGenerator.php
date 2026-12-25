@@ -23,6 +23,8 @@ class OpenApiGenerator
     private array $names = [];
     /** @var array<string, array> */
     private array $securitySchemes = [];
+    /** @var array<string, int> How often an operation id was asked for. */
+    private array $operationIds = [];
 
     public function __construct(
         private readonly Container $container,
@@ -71,7 +73,7 @@ class OpenApiGenerator
     {
         $options = $endpoint->options;
         $operation = [
-            'operationId' => strtolower($endpoint->method) . preg_replace('/[^a-zA-Z0-9]+/', '_', rtrim($path, '}/')),
+            'operationId' => $this->operationId($endpoint->method, $path),
             'summary' => $options['summary'] ?? $path,
         ];
 
@@ -89,7 +91,11 @@ class OpenApiGenerator
         $parameters = [];
         $security = [];
         $body = null;
-        $this->collect($endpoint->params, $pathParams, $parameters, $body, $security);
+        $files = [];
+        $this->collect($endpoint->params, $pathParams, $parameters, $body, $security, $files);
+        if ($files !== []) {
+            $body = $this->multipart($body, $files);
+        }
         foreach ($pathParams as $name => $_) {
             $parameters["path:$name"] ??= ['name' => $name, 'in' => 'path', 'required' => true, 'schema' => ['type' => 'string']];
         }
@@ -123,7 +129,7 @@ class OpenApiGenerator
     }
 
     /** @param list<Parameter> $params */
-    private function collect(array $params, array $pathParams, array &$parameters, ?array &$body, array &$security): void
+    private function collect(array $params, array $pathParams, array &$parameters, ?array &$body, array &$security, array &$files): void
     {
         foreach ($params as $param) {
             switch ($param->source) {
@@ -138,7 +144,7 @@ class OpenApiGenerator
                     }
                     // Values set by hand have no parameters.
                     if ($factory !== null || !$this->container->has($param->key) || str_ends_with($param->key, '::__invoke')) {
-                        $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security);
+                        $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security, $files);
                     }
                     break;
 
@@ -147,8 +153,12 @@ class OpenApiGenerator
                         'required' => $param->isRequired(),
                         'content' => ['application/json' => ['schema' => $param->signature === null
                             ? ($param->type === 'array' ? new \stdClass() : ['type' => 'object'])
-                            : $this->signatureSchema($param->signature)]],
+                            : ($this->signatureSchema($param->signature) ?: new \stdClass())]],
                     ];
+                    break;
+
+                case Source::File:
+                    $files[$param->key] = $param->isRequired();
                     break;
 
                 case Source::QueryObject:
@@ -186,17 +196,53 @@ class OpenApiGenerator
                         'name' => $isList ? $param->key . '[]' : $param->key,
                         'in' => $in,
                         'required' => $in === 'path' || $param->isRequired(),
-                        'schema' => $schema,
+                        'schema' => $schema ?: new \stdClass(),
                     ];
                     break;
             }
         }
     }
 
+    /** Ids have to be unique, but "/a/b" and "/a_b" both become "a_b". */
+    private function operationId(string $method, string $path): string
+    {
+        $id = strtolower($method) . preg_replace('/[^a-zA-Z0-9]+/', '_', rtrim($path, '}/'));
+        while (($count = $this->operationIds[$id] = ($this->operationIds[$id] ?? 0) + 1) > 1) {
+            $id .= "_$count";
+        }
+
+        return $id;
+    }
+
+    /**
+     * A form with the fields of the body and the files.
+     *
+     * @param array<string, bool> $files Name => required.
+     */
+    private function multipart(?array $body, array $files): array
+    {
+        $schema = (array) ($body['content']['application/json']['schema'] ?? []);
+        if (isset($schema['$ref'])) {
+            $schema = $this->schemas[substr($schema['$ref'], strlen('#/components/schemas/'))];
+        }
+        $required = array_keys(array_filter($files));
+        if ($body['required'] ?? false) {
+            $required = [...$schema['required'] ?? [], ...$required];
+        }
+
+        return [
+            'required' => $required !== [],
+            'content' => ['multipart/form-data' => ['schema' => [
+                'type' => 'object',
+                'properties' => (array) ($schema['properties'] ?? []) + array_map(static fn() => ['type' => 'string', 'format' => 'binary'], $files),
+            ] + ($required === [] ? [] : ['required' => $required])]],
+        ];
+    }
+
     private function responseSchema(Endpoint $endpoint): array|\stdClass
     {
         if ($endpoint->responseModel !== null) {
-            return $this->signatureSchema($endpoint->responseModel);
+            return $this->signatureSchema($endpoint->responseModel) ?: new \stdClass();
         }
         $type = $endpoint->reflection->getReturnType();
         if ($type === null || ($type instanceof \ReflectionNamedType
@@ -210,7 +256,7 @@ class OpenApiGenerator
     private function signatureSchema(string $signature): array
     {
         if (preg_match('/^(?:list|array)<\s*(?:(?:int|string|array-key)\s*,\s*)?(.+?)\s*>$/', $signature, $match)) {
-            return ['type' => 'array', 'items' => $this->signatureSchema($match[1])];
+            return ['type' => 'array', 'items' => $this->signatureSchema($match[1]) ?: new \stdClass()];
         }
 
         return $this->typeSchema($signature);
@@ -229,7 +275,7 @@ class OpenApiGenerator
             return ['anyOf' => [$schema, ['type' => 'null']]];
         }
         if ($type instanceof \ReflectionUnionType) {
-            return ['anyOf' => array_map($this->schemaOf(...), $type->getTypes())];
+            return ['anyOf' => array_map(fn(\ReflectionType $part) => $this->schemaOf($part) ?: new \stdClass(), $type->getTypes())];
         }
 
         return [];

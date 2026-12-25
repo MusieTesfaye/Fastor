@@ -3,7 +3,9 @@
 
 declare(strict_types=1);
 
+use Composer\InstalledVersions;
 use Fastor\Console\ErrorRenderer;
+use Fastor\Runtime\Engine;
 
 (static function (array $argv): void {
     // Set by Composer's vendor/bin proxy. Otherwise this is a checkout of the framework.
@@ -42,12 +44,20 @@ use Fastor\Console\ErrorRenderer;
         return;
     }
 
-    if (!in_array($command, ['run', 'start', 'dev'], true)) {
+    if ($command === '--version' || $command === '-V') {
+        echo 'Fastor ' . (InstalledVersions::getPrettyVersion('fastor/fastor') ?? 'unknown') . ', PHP ' . PHP_VERSION
+            . ', ' . (rtrim(Engine::namespace(), '\\') ?: 'no server extension') . "\n";
+        return;
+    }
+
+    $help = $command === null || $command === 'help' || $command === '--help' || in_array('--help', $args, true);
+    if ($help || !in_array($command, ['run', 'start', 'dev'], true)) {
         echo <<<'TXT'
             Usage:
               fastor init                    Create a main.php to start from
               fastor dev [file] [options]    Start the server for development: with /docs, error messages, and only for this computer
               fastor run [file] [options]    Start the server (default file: main.php or app.php)
+              fastor --version               Show the versions of Fastor, PHP and the server extension
 
             Options:
               --host <host>        Default: FASTOR_HOST, or 0.0.0.0 (127.0.0.1 in development)
@@ -56,7 +66,7 @@ use Fastor\Console\ErrorRenderer;
               --env <env>          Default: FASTOR_ENV or production
 
             TXT;
-        exit($command === null || $command === '--help' || $command === 'help' ? 0 : 1);
+        exit($help ? 0 : 1);
     }
 
     // The app reads its defaults from the environment.
@@ -98,7 +108,8 @@ use Fastor\Console\ErrorRenderer;
             app()->run();
         }
     } catch (\Throwable $e) {
-        ErrorRenderer::render($e, app()->isDev() ? 'development' : 'production');
+        // Without asking the app, which may be what failed.
+        ErrorRenderer::render($e, (string) env('FASTOR_ENV', 'production'));
         exit(1);
     }
 })($argv);

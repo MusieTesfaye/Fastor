@@ -14,6 +14,7 @@ enum Source
     case Header;
     case Cookie;
     case Body;
+    case File;
     case QueryObject;
     /** The value a registered or callable dependency returns. */
     case Dependency;
@@ -34,7 +35,7 @@ enum Source
     public function isInput(): bool
     {
         return match ($this) {
-            self::Path, self::Query, self::PathOrQuery, self::Header, self::Cookie, self::Body, self::QueryObject => true,
+            self::Path, self::Query, self::PathOrQuery, self::Header, self::Cookie, self::Body, self::File, self::QueryObject => true,
             default => false,
         };
     }

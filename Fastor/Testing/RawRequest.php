@@ -11,7 +11,6 @@ final class RawRequest
     public array $server;
     public array $get = [];
     public array $cookie = [];
-    public array $files = [];
 
     public function __construct(
         string $method,
@@ -19,6 +18,7 @@ final class RawRequest
         public array $header = [],
         public ?array $post = null,
         private readonly string $body = '',
+        public array $files = [],
     ) {
         $this->server = [
             'request_method' => strtoupper($method),
@@ -27,6 +27,12 @@ final class RawRequest
             'remote_addr' => '127.0.0.1',
         ];
         parse_str($this->server['query_string'], $this->get);
+        foreach (explode(';', $header['cookie'] ?? '') as $cookie) {
+            if (str_contains($cookie, '=')) {
+                [$name, $value] = explode('=', trim($cookie), 2);
+                $this->cookie[$name] = urldecode($value);
+            }
+        }
     }
 
     public function rawContent(): string

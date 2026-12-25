@@ -85,6 +85,24 @@ class Request
         return $this->raw->files ?? [];
     }
 
+    /**
+     * The files of one form field: "photos" for <input type="file" name="photos[]" multiple>.
+     *
+     * @return list<UploadedFile> Check their $error.
+     */
+    public function uploads(string $key): array
+    {
+        $files = $this->files()[$key] ?? [];
+        if (!is_array($files) || $files === []) {
+            return [];
+        }
+
+        return array_map(
+            UploadedFile::fromArray(...),
+            array_values(array_filter(array_key_exists('tmp_name', $files) ? [$files] : $files, is_array(...)))
+        );
+    }
+
     /** The body decoded as JSON, whatever its content type says. */
     public function json(): array
     {
@@ -105,7 +123,10 @@ class Request
     /** True when the body is a submitted form, whose values are all strings. */
     public function isForm(): bool
     {
-        return !empty($this->raw->post) && !str_contains((string) $this->header('content-type', ''), 'json');
+        $type = (string) $this->header('content-type', '');
+
+        // A multipart form may have files and no other fields.
+        return (!empty($this->raw->post) && !str_contains($type, 'json')) || stripos($type, 'multipart/form-data') === 0;
     }
 
     /**
@@ -117,7 +138,7 @@ class Request
     public function body(): array
     {
         if ($this->isForm()) {
-            return $this->raw->post;
+            return $this->raw->post ?? [];
         }
         if ($this->rawContent() !== '' && preg_match('~^application/([\w.-]+\+)?json\s*(;|$)~i', (string) $this->header('content-type')) !== 1) {
             throw new HttpException(415, 'Send the body as application/json');

@@ -3,7 +3,10 @@
 /**
  * Tests against a running server. Needs ext-openswoole or ext-swoole:
  *
- *     php tests/Server/run.php
+ *     php tests/Server/run.php                     everything
+ *     php tests/Server/run.php features            one part: features, memory or recycling
+ *
+ * Parts can run at the same time, each with its own FASTOR_TEST_PORT.
  */
 
 require __DIR__ . '/../../vendor/autoload.php';
@@ -90,8 +93,7 @@ function start(array $env): mixed
     if ($extension = getenv('FASTOR_TEST_EXTENSION')) {
         array_push($command, '-d', "extension=$extension");
     }
-    $log = getenv('FASTOR_TEST_LOG') ?: '/dev/null';
-    $process = proc_open([...$command, __DIR__ . '/main.php'], [1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']], $pipes, null, $env + getenv());
+    $process = proc_open([...$command, __DIR__ . '/main.php'], [1 => ['file', LOG, 'a'], 2 => ['file', LOG, 'a']], $pipes, null, $env + getenv());
     for ($i = 0; $i < 100; $i++) {
         usleep(50_000);
         if ($socket = @fsockopen('127.0.0.1', PORT)) {
@@ -106,6 +108,9 @@ function stop(mixed $process): void
 {
     proc_terminate($process);
     proc_close($process);
+    // The server replaces a worker that crashed, so clients may not notice.
+    preg_match_all('/^PHP Fatal error.*|abnormal exit.*/m', (string) file_get_contents(LOG), $crashes);
+    check('no worker crashed', $crashes[0] === [], array_slice(array_unique($crashes[0]), 0, 3));
 }
 
 function inCoroutine(callable $callback): void
@@ -121,10 +126,18 @@ function inCoroutine(callable $callback): void
     Engine::name('Event')::wait();
 }
 
+$parts = array_slice($argv, 1) ?: ['features', 'memory', 'recycling'];
+if (($unknown = array_diff($parts, ['features', 'memory', 'recycling'])) !== []) {
+    fwrite(STDERR, 'Unknown part: ' . implode(', ', $unknown) . "\n");
+    exit(1);
+}
+define('LOG', getenv('FASTOR_TEST_LOG') ?: tempnam(sys_get_temp_dir(), 'fastor-log'));
+file_put_contents(LOG, '');
 $file = tempnam(sys_get_temp_dir(), 'fastor');
 $env = ['PORT' => (string) PORT, 'FASTOR_HOST' => '127.0.0.1', 'TEST_FILE' => $file];
 echo 'PHP ' . PHP_VERSION . ', ' . Engine::namespace() . "\n";
 
+if (in_array('features', $parts, true)) {
 $server = start($env);
 inCoroutine(function () use ($file) {
     $results = together(300, function (int $i) {
@@ -142,6 +155,14 @@ inCoroutine(function () use ($file) {
     check('form body', $client->body === '{"text":"a","n":3}', $client->body);
     $client = client('POST', '/notes', ['Content-Type' => 'application/json'], '{"n":"x"}');
     check('validation errors', $client->statusCode === 422 && count(json_decode($client->body, true)['details']) === 2, $client->body);
+
+    $part = fn(string $field, string $content) => "--xyz\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$field.bin\"\r\n"
+        . "Content-Type: application/octet-stream\r\n\r\n$content\r\n";
+    $multipart = ['Content-Type' => 'multipart/form-data; boundary=xyz'];
+    $client = client('POST', '/upload', $multipart, $part('file', "a\0b") . $part('many[]', '1') . $part('many[]', '2') . "--xyz--\r\n");
+    check('file upload', json_decode($client->body, true) === ['name' => 'file.bin', 'size' => 3, 'hash' => md5("a\0b"), 'many' => 2], $client->body);
+    $client = client('POST', '/upload', $multipart, $part('other', 'x') . "--xyz--\r\n");
+    check('missing file', $client->statusCode === 422, [$client->statusCode, $client->body]);
 
     $users = together(60, fn() => client('GET', '/pool')->body);
     check('a pooled connection is used by one request at a time', array_unique($users) === ['{"users":1}'], array_unique($users));
@@ -243,6 +264,13 @@ inCoroutine(function () use ($file) {
     check('half a request is', $results['half'] === ['', true], $results['half']);
     check('a quiet WebSocket client stays connected', $results['kept'] === true, $results['kept']);
 
+});
+stop($server);
+}
+
+if (in_array('memory', $parts, true)) {
+$server = start($env);
+inCoroutine(function () {
     $memory = function (): array {
         $bytes = [];
         foreach (together(40, fn() => json_decode(client('GET', '/memory')->body, true)) as $sample) {
@@ -269,21 +297,29 @@ inCoroutine(function () use ($file) {
     check('memory stays flat over 8000 requests', array_keys($before) === array_keys($after) && $growth < 100_000, [$before, $after]);
 });
 stop($server);
+}
 
+if (in_array('recycling', $parts, true)) {
+file_put_contents($file, '');
 $server = start(['TEST_MAX_MEMORY' => '40'] + $env);
 inCoroutine(function () {
     $pids = [];
     $failed = 0;
     for ($i = 0; $i < 60; $i++) {
-        foreach (together(50, fn() => client('GET', '/leak')) as $client) {
+        // 47, so that the memory check, every 100 requests, does not always come after the slow ones.
+        foreach (together(47, fn($n) => client('GET', $n % 5 === 0 ? '/leak?wait=150' : '/leak')) as $client) {
             $pids[json_decode((string) $client->body, true)['pid'] ?? 0] = true;
             $failed += $client->statusCode === 200 ? 0 : 1;
         }
     }
     check('a leaking worker is replaced', count($pids) > 2, count($pids));
-    check('no request fails when that happens', $failed === 0, $failed);
+    check('no request fails when that happens, running ones included', $failed === 0, $failed);
 });
+$replaced = substr_count((string) file_get_contents($file), 'shutdown');
+check('a replaced worker runs the shutdown callbacks', $replaced > 0, $replaced);
 stop($server);
+}
 unlink($file);
+getenv('FASTOR_TEST_LOG') || unlink(LOG);
 
 exit(($failed ?? false) ? 1 : 0);

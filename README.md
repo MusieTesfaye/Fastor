@@ -68,6 +68,7 @@ For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
 | class marked `#[Query]` or `#[Body]` | query string, or body with any method |
 | `#[Query]`, `#[Header]`, `#[Cookie]`, `#[Body]` | what it says; `$userAgent` reads `user-agent` |
 | `#[Body(listOf: Item::class)] array $items` | JSON list of objects |
+| `UploadedFile $avatar` | file in a multipart form |
 | any other class, `#[Depends(...)]` | dependency injection |
 | `Request`, `Response`, `BackgroundTasks`, `Broadcast`, `App` | the framework |
 
@@ -88,6 +89,19 @@ nested objects, and on parameters: `#[Range(1, 100)] int $limit = 20`. Implement
 `Fastor\Validation\Constraint` for your own. PHPDoc types such as `list<Item>` and
 `non-empty-string` are enforced as well, by [Valinor](https://github.com/CuyZ/Valinor).
 
+### Files
+
+```php
+$app->post('/avatar', function (#[Max(500_000)] UploadedFile $avatar, Profile $profile) {
+    $avatar->moveTo('/data/avatars/' . bin2hex(random_bytes(16)));
+});
+```
+
+The other fields of the form fill in the body class. Use `?UploadedFile` for an optional file, and
+`$request->uploads('photos')` for a field with several. `$name` and `$type` are what the client
+claims: do not use them as a path, or to decide whether a file is safe. The whole request is limited
+to 2 MB, unless you raise `new App(maxBodySize: ...)`.
+
 ## Responses
 
 Return data to send JSON. A response model keeps everything else private:
@@ -100,7 +114,7 @@ $app->get('/users', fn(Users $users) => $users->all(), response: 'list<App\UserO
 Return a `Response` for anything else (`html`, `text`, `file`, `redirect`, `cookie`, `stream`), or
 `yield` strings to stream them. `abort(404, 'Not Found')` stops with an error, and
 `$app->exceptionHandler(MyException::class, fn($e) => ...)` handles your own exceptions, with status
-500 unless you set another.
+500 (422 for a `ValidationException`) unless you set another.
 
 When a client chooses which file to send, always pass the directory: `$response->file($name, root: $dir)`.
 
@@ -242,6 +256,7 @@ $client->app->override(current_user(...), fn() => new User('ann'));
 $client->json('POST', '/signup', ['email' => 'a@b.co', 'age' => 30])->assertStatus(201);
 ```
 
+`$client->upload('/avatar', ['avatar' => 'cat.png'])` sends files, and a `Cookie` header sends cookies.
 `resetOverrides()` brings the original dependencies back.
 
 ## Logging

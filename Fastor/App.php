@@ -112,7 +112,7 @@ final class App
             $this,
             $this->kernel,
             $this->logger,
-            $workers ?? (int) env('FASTOR_WORKERS', Engine::cpuCount()),
+            self::number('workers', $workers ?? env('FASTOR_WORKERS'), Engine::cpuCount(), PHP_INT_MAX),
             $maxMemory,
             $maxBodySize,
             $idleTimeout,
@@ -307,7 +307,7 @@ final class App
             return;
         }
         $host ??= (string) env('FASTOR_HOST', $this->isDev() ? '127.0.0.1' : '0.0.0.0');
-        $port ??= (int) env('PORT', 8000);
+        $port = self::number('port', $port ?? env('PORT'), 8000, 65535);
 
         $this->runner = ($this->createRunner)();
         $this->running = true;
@@ -365,6 +365,21 @@ final class App
         }
 
         return self::$instance ?? throw new \LogicException("$file does not create an App");
+    }
+
+    /** A typo must not become 0, which the server takes for "any free port". */
+    private static function number(string $name, mixed $value, int $default, int $max): int
+    {
+        if ($value === null || $value === '') {
+            return $default;
+        }
+        $number = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => $max]]);
+        if ($number === false) {
+            throw new \InvalidArgumentException("Invalid $name " . var_export($value, true) . ': expected a number '
+                . ($max === PHP_INT_MAX ? 'of at least 1' : "from 1 to $max"));
+        }
+
+        return $number;
     }
 
     private function changed(): self

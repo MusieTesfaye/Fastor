@@ -43,7 +43,7 @@ final readonly class Parameter
             Source::Path => 'path',
             Source::Header => 'header',
             Source::Cookie => 'cookie',
-            Source::Body => 'body',
+            Source::Body, Source::File => 'body',
             default => 'query',
         };
     }

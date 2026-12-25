@@ -60,6 +60,7 @@ To add a new built-in validator:
     ```bash
     php tests/run.php          # no extension needed
     php tests/Server/run.php   # starts a server, needs openswoole or swoole
+    php tests/Server/run.php recycling   # only one part: features, memory or recycling
     ```
 4.  **Add Tests**: If you are adding a new feature or fixing a bug, please include appropriate tests.
 5.  **Submit PR**: Submit your pull request to the `main` branch. Provide a clear description of the changes.
