@@ -74,7 +74,7 @@ pre code { font-size: inherit; }
   background: var(--panel);
 }
 .name { color: var(--ink); font-size: 1.35rem; font-weight: 800; text-decoration: none; font-variation-settings: 'MONO' 0, 'CASL' 1; }
-.source { white-space: nowrap; }
+.source, .api { white-space: nowrap; }
 .menu { display: none; }
 button { font: inherit; color: inherit; cursor: pointer; }
 .search { position: relative; margin-left: auto; width: min(22rem, 45vw); }
@@ -189,6 +189,7 @@ td:first-child { min-width: 11rem; }
   .columns { grid-template-columns: minmax(0, 1fr); }
   .demo { grid-template-columns: minmax(0, 1fr); }
   .top { gap: .8rem; }
+  .search { flex: 1; min-width: 0; }
   .source { display: none; }
   .menu { display: block; padding: .3rem .8rem; background: none; border: 1px solid var(--quiet); border-radius: 4px; }
   .js .nav { display: none; position: static; max-height: none; }

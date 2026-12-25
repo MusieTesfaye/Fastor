@@ -6,3 +6,4 @@
 .gitattributes export-ignore
 composer.lock export-ignore
 phpunit.xml export-ignore
+/Fastor/OpenApi/swagger-ui/* linguist-vendored -diff -text

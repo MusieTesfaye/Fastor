@@ -170,6 +170,19 @@ class FeaturesTest extends TestCase
         $this->same(['Shown on the invoice', ['ACME']], [$schema['company']['description'], $schema['company']['examples']]);
     }
 
+    /** examples/shop.php is what people try first. */
+    public function testShopExample()
+    {
+        $shop = \Fastor\Testing\TestClient::load(__DIR__ . '/../../examples/shop.php');
+        $token = $shop->post('/token', ['username' => 'demo', 'password' => 'demo'])->assertStatus(200)->json()['access_token'];
+        $shop->json('POST', '/items', ['name' => 'Ink', 'price' => 3])->assertStatus(401);
+        $shop->json('POST', '/items', ['name' => 'Ink', 'price' => 3, 'availableFrom' => '2026-01-31'], ['Authorization' => "Bearer $token"])->assertStatus(201);
+        $this->same(3, count($shop->get('/items')->assertStatus(200)->json()));
+        $this->same(1, count($shop->get('/items?category=paper')->json()));
+        $shop->request('DELETE', '/items/3', null, '', ['Authorization' => "Bearer $token"])->assertStatus(204);
+        $shop->get('/items/3')->assertStatus(404);
+    }
+
     /** The same dates everywhere, and none that PHP would silently move to another day. */
     public function testDates()
     {

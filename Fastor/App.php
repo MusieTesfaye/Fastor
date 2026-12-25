@@ -10,6 +10,7 @@ use Fastor\DependencyInjection\Definition;
 use Fastor\Http\Json;
 use Fastor\Http\Request;
 use Fastor\Http\Response;
+use Fastor\Http\StaticFiles;
 use Fastor\Logging\Logger;
 use Fastor\OpenApi\OpenApiGenerator;
 use Fastor\OpenApi\SwaggerUi;
@@ -438,10 +439,19 @@ final class App
             return $response->end($this->openApi)->header('Content-Type', 'application/json');
         }, ['hidden' => true]);
 
+        $filesUrl = rtrim($this->docsUrl, '/');
         $this->get(
             $this->docsUrl,
-            fn(Response $response) => $response->html(SwaggerUi::html($this->title, $this->openapiUrl)),
+            fn(Response $response) => $response->html(SwaggerUi::html($this->title, $this->openapiUrl, $filesUrl)),
             ['hidden' => true]
         );
+        $files = new StaticFiles(SwaggerUi::DIRECTORY, maxAge: 31_536_000);
+        foreach (array_keys(SwaggerUi::FILES) as $file) {
+            $this->get(
+                "$filesUrl/$file",
+                static fn(Request $request, Response $response) => $files($request, $response, $file),
+                ['hidden' => true]
+            );
+        }
     }
 }

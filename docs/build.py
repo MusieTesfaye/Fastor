@@ -4,9 +4,10 @@
     pip install -r docs/requirements.txt
     python3 docs/build.py
 
-Fails when a link leads nowhere.
+Fails when a link leads nowhere. "--api /docs" adds a link to the Swagger UI of the
+server that serves the site, as examples/shop.php does.
 """
-import html, json, re, shutil, sys
+import argparse, html, json, re, shutil, sys
 from pathlib import Path
 
 import markdown
@@ -119,6 +120,9 @@ def plain(markup):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--api', metavar='URL')
+    api = parser.parse_args().api
     pages = {name: render(name) for name in ORDER}
     unlisted = {path.stem for path in (HERE / 'pages').glob('*.md')} - set(ORDER)
     problems = [f'{name}.md is not in the navigation' for name in unlisted]
@@ -167,6 +171,7 @@ def main():
             'TITLE': 'Fastor, a typed PHP framework' if name == 'index' else f'{html.escape(page["title"])} | Fastor',
             'KIND': 'home' if name == 'index' else 'page', 'NAV': nav, 'HERO': page['hero'], 'BODY': page['body'], 'TOC': toc,
             'AROUND': f'<nav class="around" aria-label="Previous and next page">{"".join(around)}</nav>' if around else '',
+            'API': f'<a class="api" href="{html.escape(api)}">Try the API</a>' if api else '',
             'EDIT': f'{REPOSITORY}/edit/main/docs/pages/{name}.md', 'REPOSITORY': REPOSITORY,
         }
         # In one pass, so that nothing inside a page is replaced.

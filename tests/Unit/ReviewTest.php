@@ -240,7 +240,13 @@ class ReviewTest extends TestCase
         $this->same('No such x', $op['responses']['404']['description']);
         $this->same('post_x_id', $op['operationId']);
         $this->same(true, in_array('tags[]', array_column($op['parameters'], 'name'), true));
-        $this->same(true, str_contains($this->get('/docs')->getContent(), 'integrity="sha384-'));
+        $page = $this->get('/docs')->getContent();
+        $this->same(0, preg_match('~(src|href)="(https?:)?//~', $page)); // Nothing from other hosts.
+        foreach (\Fastor\OpenApi\SwaggerUi::FILES as $file => $hash) {
+            $this->same(true, str_contains($page, "\"/docs/$file?v="));
+            $this->get("/docs/$file")->assertStatus(200);
+            $this->same($hash, 'sha384-' . base64_encode(hash_file('sha384', \Fastor\OpenApi\SwaggerUi::DIRECTORY . "/$file", true)));
+        }
     }
 
     public function testOverrides()

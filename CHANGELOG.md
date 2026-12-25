@@ -8,6 +8,8 @@ what changes for existing apps.
 ### Added
 
 - Documentation site in `docs/`, with a tutorial, guides and a reference. Its examples are tests.
+- `examples/shop.php`, an API with logins, uploads and validation to try in Swagger UI.
+- `/docs` works without internet access. Swagger UI is part of the package.
 - `UploadedFile` parameters for files in multipart forms, `$request->uploads()` for several, and
   `TestClient::upload()`. They are in the OpenAPI document too.
 - `fastor dev` starts the server again when a file changes.

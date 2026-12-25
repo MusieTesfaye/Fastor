@@ -5,6 +5,20 @@ Fastor describes your API from the code that runs it, so the two cannot disagree
 
 They are only there in development. `new App(docs: true)` turns them on in production.
 
+## Try requests in the browser
+
+`/docs` is Swagger UI. Press "Try it out" on a route, fill in the fields and press "Execute". It shows
+the answer, and a `curl` command that does the same. Authorize logs in, when the app has a
+[security scheme](security.md).
+
+The repository has an example with logins, uploads and validation:
+
+```bash
+php Fastor/bin/fastor dev examples/shop.php
+```
+
+The app serves everything that the page needs, so it works without internet access.
+
 ## Add what code cannot say
 
 ```php
