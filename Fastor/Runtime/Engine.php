@@ -94,6 +94,16 @@ final class Engine
         return (int) self::name('Coroutine')::getPcid($id);
     }
 
+    /** Run something in a new coroutine, or right away where there are none (tests). */
+    public static function go(\Closure $callback): void
+    {
+        if (self::coroutineId() < 0) {
+            $callback();
+        } else {
+            self::name('Coroutine')::create($callback);
+        }
+    }
+
     /** Storage that is freed together with the coroutine. */
     public static function coroutineContext(int $id): ?\ArrayObject
     {

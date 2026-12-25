@@ -84,6 +84,14 @@ $app->get('/memory', fn() => ['pid' => getmypid(), 'bytes' => memory_get_usage()
 
 $app->get('/slow', function () { usleep(3_500_000); return 'slow'; });
 $app->get('/cut', function () { yield 'a'; usleep(1000); throw new Exception('x'); });
+$app->get('/events', fn(Response $response) => $response->events((function () {
+    foreach ([1, 2] as $n) {
+        yield new Fastor\Http\Event(['n' => $n], id: (string) $n);
+        usleep(1000);
+    }
+})()));
+$app->static('/static', __DIR__);
+$app->post('/fields', fn(#[Fastor\Attributes\Body] string $a, #[Fastor\Attributes\Body] int $b) => [$a, $b]);
 $app->post('/upload', fn(UploadedFile $file, Request $request) => [
     'name' => $file->name, 'size' => $file->size, 'hash' => md5($file->contents()), 'many' => count($request->uploads('many')),
 ]);

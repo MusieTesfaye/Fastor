@@ -5,6 +5,7 @@ declare(strict_types=1);
 
 use Composer\InstalledVersions;
 use Fastor\Console\ErrorRenderer;
+use Fastor\Console\Reloader;
 use Fastor\Runtime\Engine;
 
 (static function (array $argv): void {
@@ -15,6 +16,10 @@ use Fastor\Runtime\Engine;
         exit(1);
     }
     require_once $autoload;
+
+    if (getenv(Reloader::PARENT) !== false && function_exists('posix_setpgid')) {
+        posix_setpgid(0, 0); // So that the reloader can stop all processes of the server.
+    }
 
     $args = array_slice($argv, 1);
     $command = array_shift($args);
@@ -55,7 +60,8 @@ use Fastor\Runtime\Engine;
         echo <<<'TXT'
             Usage:
               fastor init                    Create a main.php to start from
-              fastor dev [file] [options]    Start the server for development: with /docs, error messages, and only for this computer
+              fastor dev [file] [options]    Start the server for development: with /docs, error messages, only for
+                                             this computer, and started again when a .php or .env file changes
               fastor run [file] [options]    Start the server (default file: main.php or app.php)
               fastor --version               Show the versions of Fastor, PHP and the server extension
 
@@ -64,6 +70,7 @@ use Fastor\Runtime\Engine;
               --port <port>        Default: PORT or 8000
               --workers <count>    Default: FASTOR_WORKERS or one per CPU core
               --env <env>          Default: FASTOR_ENV or production
+              --no-reload          With dev: do not watch for changes
 
             TXT;
         exit($help ? 0 : 1);
@@ -75,6 +82,7 @@ use Fastor\Runtime\Engine;
     }
     $variables = ['--host' => 'FASTOR_HOST', '--port' => 'PORT', '--workers' => 'FASTOR_WORKERS', '--env' => 'FASTOR_ENV'];
     $file = null;
+    $reload = $command === 'dev' && getenv(Reloader::PARENT) === false;
     while (($arg = array_shift($args)) !== null) {
         if (isset($variables[$arg])) {
             $value = array_shift($args);
@@ -84,6 +92,8 @@ use Fastor\Runtime\Engine;
             }
             $_ENV[$variables[$arg]] = $_SERVER[$variables[$arg]] = $value;
             putenv("{$variables[$arg]}=$value");
+        } elseif ($arg === '--no-reload') {
+            $reload = false;
         } elseif (str_ends_with($arg, '.php')) {
             $file = $arg;
         } else {
@@ -96,6 +106,15 @@ use Fastor\Runtime\Engine;
     if (!is_file($file)) {
         fwrite(STDERR, "$file not found.\n");
         exit(1);
+    }
+
+    if ($reload && Reloader::available() && Engine::available()) {
+        // The options are in the environment already, which the server inherits.
+        new Reloader([...Reloader::php($argv[0]), $argv[0], 'dev', $file], dirname((string) realpath($file)))->run();
+        return;
+    }
+    if ($reload && Engine::available()) {
+        fwrite(STDERR, "Not watching for changes: that needs the pcntl and posix extensions.\n");
     }
 
     // The app looks for .env next to it.

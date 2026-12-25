@@ -4,7 +4,7 @@
  * Tests against a running server. Needs ext-openswoole or ext-swoole:
  *
  *     php tests/Server/run.php                     everything
- *     php tests/Server/run.php features            one part: features, memory or recycling
+ *     php tests/Server/run.php features            one part: features, memory, recycling or reload
  *
  * Parts can run at the same time, each with its own FASTOR_TEST_PORT.
  */
@@ -106,8 +106,11 @@ function start(array $env): mixed
 
 function stop(mixed $process): void
 {
+    $started = microtime(true);
     proc_terminate($process);
     proc_close($process);
+    // "docker stop" kills after 10 seconds. An idle server has nothing to wait for.
+    check('the server stops quickly', ($took = microtime(true) - $started) < 4, $took);
     // The server replaces a worker that crashed, so clients may not notice.
     preg_match_all('/^PHP Fatal error.*|abnormal exit.*/m', (string) file_get_contents(LOG), $crashes);
     check('no worker crashed', $crashes[0] === [], array_slice(array_unique($crashes[0]), 0, 3));
@@ -126,8 +129,9 @@ function inCoroutine(callable $callback): void
     Engine::name('Event')::wait();
 }
 
-$parts = array_slice($argv, 1) ?: ['features', 'memory', 'recycling'];
-if (($unknown = array_diff($parts, ['features', 'memory', 'recycling'])) !== []) {
+const PARTS = ['features', 'memory', 'recycling', 'reload'];
+$parts = array_slice($argv, 1) ?: PARTS;
+if (($unknown = array_diff($parts, PARTS)) !== []) {
     fwrite(STDERR, 'Unknown part: ' . implode(', ', $unknown) . "\n");
     exit(1);
 }
@@ -176,6 +180,16 @@ inCoroutine(function () use ($file) {
     check('stream', client('GET', '/stream')->body === "chunk0\nchunk1\nchunk2\n");
     check('file', client('GET', '/file')->body === file_get_contents(__DIR__ . '/main.php'));
     check('cookie', (client('GET', '/cookie')->cookies['a'] ?? null) === 'b');
+    $client = client('GET', '/events');
+    check('server-sent events', $client->body === "id: 1\ndata: {\"n\":1}\n\nid: 2\ndata: {\"n\":2}\n\n" && $client->headers['content-type'] === 'text/event-stream', $client->body);
+    $client = client('GET', '/static/style.css');
+    $again = client('GET', '/static/style.css', ['If-None-Match' => $client->headers['etag'] ?? '']);
+    check('static files', [$client->body, $client->headers['content-type'], $again->statusCode, $again->body]
+        === [file_get_contents(__DIR__ . '/style.css'), 'text/css', 304, ''], [$client->body, $client->headers, $again->statusCode, $again->body]);
+    check('but no source code', client('GET', '/static/main.php')->statusCode === 404);
+    $json = client('POST', '/fields', ['Content-Type' => 'application/json'], '{"a":"x","b":2}')->body;
+    $form = client('POST', '/fields', ['Content-Type' => 'application/x-www-form-urlencoded'], 'a=x&b=2')->body;
+    check('single fields of a body', [$json, $form] === ['["x",2]', '["x",2]'], [$json, $form]);
     $client = client('HEAD', '/file');
     check('HEAD', $client->statusCode === 200 && $client->body === '', $client->statusCode);
 
@@ -318,6 +332,67 @@ inCoroutine(function () {
 $replaced = substr_count((string) file_get_contents($file), 'shutdown');
 check('a replaced worker runs the shutdown callbacks', $replaced > 0, $replaced);
 stop($server);
+}
+
+if (in_array('reload', $parts, true)) {
+$directory = sys_get_temp_dir() . '/fastor-reload-' . bin2hex(random_bytes(4));
+mkdir($directory);
+$write = fn(string $handler) => file_put_contents("$directory/main.php", '<?php require ' . var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true)
+    . "; \$app = new Fastor\\App(workers: 2); \$app->get('/', $handler); \$app->get('/slow', function () { usleep(9_000_000); return 1; }); \$app->run();");
+$ask = fn(string $path = '/', float $timeout = 1) => @file_get_contents('http://127.0.0.1:' . PORT . $path, context: stream_context_create(['http' => ['timeout' => $timeout]]));
+$answers = function (string|false $expected, float $seconds = 8) use ($ask): bool {
+    $until = microtime(true) + $seconds;
+    while (($got = $ask()) !== $expected && microtime(true) < $until) {
+        usleep(100_000);
+    }
+    return $got === $expected;
+};
+$fastor = function (string $command) use ($directory): mixed {
+    $extension = getenv('FASTOR_TEST_EXTENSION');
+    return proc_open(
+        [PHP_BINARY, ...($extension ? ['-d', "extension=$extension"] : []), dirname(__DIR__, 2) . '/Fastor/bin/fastor', $command, '--port', (string) PORT],
+        [1 => ['file', LOG, 'a'], 2 => ['file', LOG, 'a']],
+        $pipes,
+        $directory
+    );
+};
+
+$write("fn() => 'one'");
+$process = $fastor('dev');
+check('fastor dev starts', $answers('"one"'));
+// A request that takes long must not keep the old server, and with it the port.
+$slow = stream_socket_client('tcp://127.0.0.1:' . PORT);
+fwrite($slow, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
+usleep(200_000);
+$write("fn() => 'second'");
+check('a change restarts the server, even during a slow request', $answers('"second"'));
+$write("fn() => 'broken' oops");
+check('a mistake stops it', $answers(false));
+$write("fn() => 'repaired'");
+check('and correcting that starts it again', $answers('"repaired"'));
+usleep(1_000_000); // Until it has seen all changes so far.
+$reloads = fn() => substr_count((string) file_get_contents(LOG), 'Reloading: ');
+$before = $reloads();
+file_put_contents("$directory/extra.php", '<?php');
+file_put_contents("$directory/note.txt", 'x');
+usleep(2_500_000);
+check('new files count, other types do not', $reloads() - $before === 1, $reloads() - $before);
+proc_terminate($process);
+proc_close($process);
+check('stopping leaves nothing behind', $ask() === false);
+
+$process = $fastor('dev');
+$answers('"repaired"');
+proc_terminate($process, SIGKILL);
+proc_close($process);
+check('nor does killing it', $answers(false));
+
+// With the default settings, unlike the app of the other parts.
+$process = $fastor('run');
+check('fastor run starts', $answers('"repaired"'));
+stop($process);
+array_map(unlink(...), glob("$directory/*"));
+rmdir($directory);
 }
 unlink($file);
 getenv('FASTOR_TEST_LOG') || unlink(LOG);

@@ -158,9 +158,23 @@ class Request
         return $this->raw->server['request_uri'];
     }
 
+    /** Address of the client, or of the proxy in between. See TrustedProxyMiddleware. */
     public function ip(): ?string
     {
-        return $this->raw->server['remote_addr'] ?? null;
+        return $this->attributes['fastor.ip'] ?? $this->raw->server['remote_addr'] ?? null;
+    }
+
+    /** "http" or "https". Behind a proxy, only TrustedProxyMiddleware can tell. */
+    public function scheme(): string
+    {
+        return $this->attributes['fastor.scheme'] ?? 'http';
+    }
+
+    /** @internal An attribute, so that messages of a WebSocket client have it too. */
+    public function setForwarded(string $ip, string $scheme): void
+    {
+        $this->attributes['fastor.ip'] = $ip;
+        $this->attributes['fastor.scheme'] = $scheme;
     }
 
     public function rawContent(): string

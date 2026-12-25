@@ -10,6 +10,7 @@ use Fastor\DependencyInjection\Container;
 use Fastor\Routing\Endpoint;
 use Fastor\Routing\Parameter;
 use Fastor\Routing\Source;
+use Fastor\Validation\Attributes\Each;
 use Fastor\Validation\Constraint;
 use Fastor\Validation\DescribesSchema;
 use FastRoute\RouteParser\Std;
@@ -31,6 +32,7 @@ class OpenApiGenerator
         private readonly string $title = 'Fastor API',
         private readonly string $version = '0.1.0',
         private readonly string $description = '',
+        private readonly array $extra = [],
     ) {}
 
     /** @param iterable<Endpoint> $endpoints */
@@ -57,7 +59,7 @@ class OpenApiGenerator
 
         $components = array_filter(['schemas' => $this->schemas, 'securitySchemes' => $this->securitySchemes]);
 
-        return [
+        return array_replace_recursive([
             'openapi' => '3.1.0',
             'info' => array_filter([
                 'title' => $this->title,
@@ -65,7 +67,7 @@ class OpenApiGenerator
                 'description' => $this->description,
             ], static fn(string $text) => $text !== ''),
             'paths' => $paths === [] ? new \stdClass() : $paths,
-        ] + ($components === [] ? [] : ['components' => $components]);
+        ] + ($components === [] ? [] : ['components' => $components]), $this->extra);
     }
 
     /** @param array<string, string> $pathParams Name => regular expression. */
@@ -73,7 +75,7 @@ class OpenApiGenerator
     {
         $options = $endpoint->options;
         $operation = [
-            'operationId' => $this->operationId($endpoint->method, $path),
+            'operationId' => $this->operationId($endpoint, $path),
             'summary' => $options['summary'] ?? $path,
         ];
 
@@ -87,14 +89,20 @@ class OpenApiGenerator
         if (preg_match('~^/\*\*\s*\n?\s*\*?\s*([^@\s*].*?)\s*(\*/|$)~m', (string) $endpoint->reflection->getDocComment(), $match)) {
             $operation['description'] = $match[1];
         }
+        if (isset($options['description'])) {
+            $operation['description'] = $options['description'];
+        }
+        if ($options['deprecated'] ?? false) {
+            $operation['deprecated'] = true;
+        }
 
         $parameters = [];
         $security = [];
         $body = null;
-        $files = [];
-        $this->collect($endpoint->params, $pathParams, $parameters, $body, $security, $files);
-        if ($files !== []) {
-            $body = $this->multipart($body, $files);
+        $fields = [];
+        $this->collect([...$endpoint->dependencies, ...$endpoint->params], $pathParams, $parameters, $body, $security, $fields);
+        if ($fields !== []) {
+            $body = $this->withFields($body, $fields);
         }
         foreach ($pathParams as $name => $_) {
             $parameters["path:$name"] ??= ['name' => $name, 'in' => 'path', 'required' => true, 'schema' => ['type' => 'string']];
@@ -129,7 +137,7 @@ class OpenApiGenerator
     }
 
     /** @param list<Parameter> $params */
-    private function collect(array $params, array $pathParams, array &$parameters, ?array &$body, array &$security, array &$files): void
+    private function collect(array $params, array $pathParams, array &$parameters, ?array &$body, array &$security, array &$fields): void
     {
         foreach ($params as $param) {
             switch ($param->source) {
@@ -144,7 +152,7 @@ class OpenApiGenerator
                     }
                     // Values set by hand have no parameters.
                     if ($factory !== null || !$this->container->has($param->key) || str_ends_with($param->key, '::__invoke')) {
-                        $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security, $files);
+                        $this->collect($this->container->parameters($param->key), $pathParams, $parameters, $body, $security, $fields);
                     }
                     break;
 
@@ -158,7 +166,19 @@ class OpenApiGenerator
                     break;
 
                 case Source::File:
-                    $files[$param->key] = $param->isRequired();
+                    $fields[$param->key] = [['type' => 'string', 'format' => 'binary'], $param->isRequired()];
+                    break;
+
+                case Source::Files:
+                    $fields[$param->key . '[]'] = [['type' => 'array', 'items' => ['type' => 'string', 'format' => 'binary']], $param->isRequired()];
+                    break;
+
+                case Source::BodyField:
+                    $schema = $this->constrain($this->typeSchema($param->type), $param->constraints);
+                    if (is_scalar($param->default) || $param->default instanceof \BackedEnum) {
+                        $schema['default'] = $param->default;
+                    }
+                    $fields[$param->key] = [$schema, $param->isRequired()];
                     break;
 
                 case Source::QueryObject:
@@ -204,9 +224,9 @@ class OpenApiGenerator
     }
 
     /** Ids have to be unique, but "/a/b" and "/a_b" both become "a_b". */
-    private function operationId(string $method, string $path): string
+    private function operationId(Endpoint $endpoint, string $path): string
     {
-        $id = strtolower($method) . preg_replace('/[^a-zA-Z0-9]+/', '_', rtrim($path, '}/'));
+        $id = $endpoint->name ?? strtolower($endpoint->method) . preg_replace('/[^a-zA-Z0-9]+/', '_', rtrim($path, '}/'));
         while (($count = $this->operationIds[$id] = ($this->operationIds[$id] ?? 0) + 1) > 1) {
             $id .= "_$count";
         }
@@ -215,26 +235,27 @@ class OpenApiGenerator
     }
 
     /**
-     * A form with the fields of the body and the files.
+     * The body with single fields and files added. Files make it a form.
      *
-     * @param array<string, bool> $files Name => required.
+     * @param array<string, array{array, bool}> $fields Name => schema, required.
      */
-    private function multipart(?array $body, array $files): array
+    private function withFields(?array $body, array $fields): array
     {
         $schema = (array) ($body['content']['application/json']['schema'] ?? []);
         if (isset($schema['$ref'])) {
             $schema = $this->schemas[substr($schema['$ref'], strlen('#/components/schemas/'))];
         }
-        $required = array_keys(array_filter($files));
+        $required = array_keys(array_filter($fields, static fn(array $field) => $field[1]));
         if ($body['required'] ?? false) {
             $required = [...$schema['required'] ?? [], ...$required];
         }
+        $isForm = array_any($fields, static fn(array $field) => (((array) ($field[0]['items'] ?? $field[0]))['format'] ?? '') === 'binary');
 
         return [
             'required' => $required !== [],
-            'content' => ['multipart/form-data' => ['schema' => [
+            'content' => [$isForm ? 'multipart/form-data' : 'application/json' => ['schema' => [
                 'type' => 'object',
-                'properties' => (array) ($schema['properties'] ?? []) + array_map(static fn() => ['type' => 'string', 'format' => 'binary'], $files),
+                'properties' => (array) ($schema['properties'] ?? []) + array_map(static fn(array $field) => $field[0] ?: new \stdClass(), $fields),
             ] + ($required === [] ? [] : ['required' => $required])]],
         ];
     }
@@ -307,6 +328,9 @@ class OpenApiGenerator
     {
         $type = is_array($schema['type'] ?? null) ? $schema['type'][0] : $schema['type'] ?? '';
         foreach ($constraints as $constraint) {
+            if ($constraint instanceof Each && isset($schema['items'])) {
+                $schema['items'] = $this->constrain((array) $schema['items'], $constraint->constraints) ?: new \stdClass();
+            }
             if ($constraint instanceof DescribesSchema) {
                 $schema = $constraint->schema($type) + $schema;
             }

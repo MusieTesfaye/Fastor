@@ -17,6 +17,11 @@ use Fastor\Http\Response;
  */
 final class TestClient
 {
+    private ?FakeServer $server = null;
+    private ?\Fastor\WebSocket\Hub $hub = null;
+    /** @var array<int, TestWebSocket> */
+    private array $sockets = [];
+
     /** Runs the startup callbacks. Call close() to run the shutdown callbacks. */
     public function __construct(public readonly App $app)
     {
@@ -88,6 +93,52 @@ final class TestClient
             );
         } finally {
             array_map(static fn(string $path) => is_file($path) && unlink($path), $copies);
+        }
+    }
+
+    /**
+     * Connect to a WebSocket route. Several clients can be connected, and get broadcasts:
+     *
+     *     $ws = $client->websocket('/rooms/red');
+     *     $ws->send('hello')->receive();
+     */
+    public function websocket(string $uri, array $headers = []): TestWebSocket
+    {
+        $this->app->boot();
+        $this->server ??= new FakeServer();
+        $this->hub ??= $this->app->connectHub($this->server);
+
+        $fd = $this->server->connect();
+        $request = new RawRequest('GET', $uri, array_change_key_case($headers, CASE_LOWER) + [
+            'host' => 'localhost',
+            'sec-websocket-key' => base64_encode(random_bytes(16)),
+        ]);
+        $request->fd = $fd;
+        $raw = new RawResponse();
+        $raw->onEnd = fn() => $raw->status === 101 && $this->server->open($fd);
+        $response = $this->hub->handshake($request, $raw);
+
+        $socket = new TestWebSocket(new TestResponse($response), $this->hub, $this->server, $fd, $this->settle(...));
+        if ($socket->isConnected()) {
+            $this->sockets[$fd] = $socket;
+        }
+        $this->settle();
+
+        return $socket;
+    }
+
+    /** The server closes connections after the handler that asked for it, and so does this. */
+    private function settle(): void
+    {
+        while (($leaving = $this->server->takeLeaving()) !== []) {
+            foreach ($leaving as $fd => $code) {
+                if (isset($this->sockets[$fd])) {
+                    $this->sockets[$fd]->closed($code);
+                    unset($this->sockets[$fd]);
+                }
+                $this->server->forget($fd);
+                $this->hub->close($fd);
+            }
         }
     }
 

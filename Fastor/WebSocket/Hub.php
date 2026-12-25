@@ -41,14 +41,14 @@ final class Hub
         private readonly int $maxQueuedBytes,
     ) {}
 
-    public function handshake(object $raw, object $rawResponse): void
+    public function handshake(object $raw, object $rawResponse): Response
     {
         $fd = $raw->fd;
+        $response = new Response($rawResponse);
         $key = $raw->header['sec-websocket-key'] ?? '';
         if (strlen((string) base64_decode($key, true)) !== 16) {
-            $rawResponse->status(400);
-            $rawResponse->end();
-            return;
+            $response->status(400)->send();
+            return $response;
         }
 
         $request = new Request($raw);
@@ -56,13 +56,15 @@ final class Hub
         $request->scope->handshake = new Handshake($this, $request, $key);
         $this->handshakes[$fd] = true;
         try {
-            $this->kernel->handle($request, new Response($rawResponse));
+            $this->kernel->handle($request, $response);
         } finally {
             unset($this->handshakes[$fd]);
             if (!isset($this->clients[$fd])) {
                 $connection->detach();
             }
         }
+
+        return $response;
     }
 
     public function add(Client $client): void
@@ -79,7 +81,7 @@ final class Hub
         if (isset($this->clients[$client->connection->fd])) {
             $client->connection->open();
             // On its own, because the handshake is a request that has yet to finish.
-            Engine::name('Coroutine')::create(fn() => $this->work($client));
+            Engine::go(fn() => $this->work($client));
         }
     }
 

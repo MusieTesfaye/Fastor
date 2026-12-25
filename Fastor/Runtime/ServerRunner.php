@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Fastor\Runtime;
 
 use Fastor\App;
+use Fastor\Console\Reloader;
 use Fastor\Http\Request;
 use Fastor\Http\Response;
 use Fastor\Kernel;
@@ -20,6 +21,7 @@ final class ServerRunner
     private object $server;
     private ?Hub $hub = null;
     private ?int $pingTimer = null;
+    private ?int $reloaderTimer = null;
     private bool $ready = false;
     private int $requests = 0;
     private int $memoryLimit = PHP_INT_MAX;
@@ -56,7 +58,8 @@ final class ServerRunner
         ] + ($this->idleTimeout > 0 ? [
             // Closes connections that send nothing, such as half a request.
             'heartbeat_idle_time' => $this->idleTimeout,
-            'heartbeat_check_interval' => max(1, intdiv($this->idleTimeout, 4)),
+            // The server only stops between two checks, so more seconds here would delay every deployment.
+            'heartbeat_check_interval' => 1,
         ] : []));
 
         // Exceptions would keep the arguments of every call alive, and show them in traces.
@@ -73,10 +76,10 @@ final class ServerRunner
         });
         $this->server->on('WorkerExit', function () {
             // A running timer would keep the worker from exiting.
-            if ($this->pingTimer !== null) {
-                Engine::name('Timer')::clear($this->pingTimer);
-                $this->pingTimer = null;
+            foreach (array_filter([$this->pingTimer, $this->reloaderTimer]) as $timer) {
+                Engine::name('Timer')::clear($timer);
             }
+            $this->pingTimer = $this->reloaderTimer = null;
         });
         $this->server->on('Request', $this->onRequest(...));
 
@@ -124,6 +127,14 @@ final class ServerRunner
             $this->logger->critical('Startup failed: ' . $e->getMessage(), ['exception' => $e]);
             $this->server->shutdown();
             return;
+        }
+
+        $reloader = (int) getenv(Reloader::PARENT);
+        if ($reloader > 0 && $this->server->worker_id === 0) {
+            // Stop when "fastor dev" was killed, or the server would keep the port forever.
+            $this->reloaderTimer = Engine::name('Timer')::tick(1000, function () use ($reloader) {
+                posix_kill($reloader, 0) || $this->server->shutdown();
+            });
         }
 
         if ($this->hub !== null && $this->idleTimeout > 0) {

@@ -86,7 +86,7 @@ final class Kernel
 
         $this->endpoints = $this->handlers = $this->webSocketHandlers = [];
         foreach ($this->router->getRoutes() as $index => $route) {
-            $endpoint = $this->endpoint($route['method'], $route['path'], $route['handler'], $route['options']);
+            $endpoint = $this->endpoint($route['method'], $route['path'], $route['handler'], $route['options'], $route['dependencies'], $route['name']);
             $this->endpoints[$index] = $endpoint;
             $this->handlers[$index] = $this->wrap($route['middleware'], $endpoint->call(...));
         }
@@ -178,10 +178,10 @@ final class Kernel
         }
     }
 
-    private function endpoint(string $method, string $path, mixed $handler, array $options): Endpoint
+    private function endpoint(string $method, string $path, mixed $handler, array $options, array $dependencies = [], ?string $name = null): Endpoint
     {
-        $endpoint = new Endpoint($method, $path, $handler, $options, $this->compiler, $this->resolver, $this->container, $this->mapper);
-        foreach ($endpoint->params as $param) {
+        $endpoint = new Endpoint($method, $path, $handler, $options, $this->compiler, $this->resolver, $this->container, $this->mapper, $dependencies, $name);
+        foreach ([...$endpoint->dependencies, ...$endpoint->params] as $param) {
             if ($param->source === Source::Service || $param->source === Source::Dependency) {
                 $this->container->checkOne($param->key);
             }
@@ -193,9 +193,13 @@ final class Kernel
 
     private function webSocketHandler(array $route): \Closure
     {
-        [$open, $message, $close] = array_map(
+        $dependencies = $route['dependencies'];
+        // Dependencies of the router can refuse a client, so they run during the handshake.
+        $open = $route['open'] ?? ($dependencies === [] ? null : static function (): void {});
+        $open = $open === null ? null : $this->endpoint('WS', $route['path'], $open, $route['options'], $dependencies);
+        [$message, $close] = array_map(
             fn(?callable $handler) => $handler === null ? null : $this->endpoint('WS', $route['path'], $handler, $route['options']),
-            [$route['open'], $route['message'], $route['close']]
+            [$route['message'], $route['close']]
         );
 
         $webSocket = new WebSocketRoute($message, $close);

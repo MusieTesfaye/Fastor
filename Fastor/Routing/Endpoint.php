@@ -19,6 +19,8 @@ final class Endpoint
 {
     /** @var list<Parameter> */
     public readonly array $params;
+    /** @var list<Parameter> Resolved before $params, for what they do and not for their value. */
+    public readonly array $dependencies;
     public readonly \ReflectionFunctionAbstract $reflection;
     public readonly ?string $responseModel;
     /** Class whose instance the method needs, when it is not created yet. */
@@ -34,6 +36,8 @@ final class Endpoint
         private readonly ParameterResolver $resolver,
         private readonly Container $container,
         private readonly Mapper $mapper,
+        array $dependencies = [],
+        public readonly ?string $name = null,
     ) {
         if (is_string($handler) && str_contains($handler, '@')) {
             $handler = explode('@', $handler, 2);
@@ -54,6 +58,10 @@ final class Endpoint
         }
 
         try {
+            $this->dependencies = array_map(
+                static fn(string|\Closure $target) => new Parameter('dependency', Source::Dependency, $compiler->dependencyId($target)),
+                $dependencies
+            );
             $this->params = $compiler->compileHandler($this->reflection, self::pathParams($path), $method);
         } catch (\LogicException $e) {
             throw new \LogicException("$method $path: " . $e->getMessage(), 0, $e);
@@ -80,6 +88,9 @@ final class Endpoint
 
     public function call(Request $request): mixed
     {
+        if ($this->dependencies !== []) {
+            $this->resolver->resolve($this->dependencies, $request);
+        }
         $args = $this->resolver->resolve($this->params, $request);
         $result = $this->controller === null
             ? ($this->target)(...$args)

@@ -81,8 +81,9 @@ class Response
 
     /**
      * @param string|null $root Only send files inside this directory. Always use it when a client chooses the path.
+     * @param string|null $download Have browsers save the file under this name instead of showing it.
      */
-    public function file(string $path, ?string $contentType = null, ?string $root = null): self
+    public function file(string $path, ?string $contentType = null, ?string $root = null, ?string $download = null): self
     {
         if ($root !== null) {
             $root = realpath($root);
@@ -101,7 +102,34 @@ class Response
         if ($contentType !== null) {
             $this->header('Content-Type', $contentType);
         }
+        if ($download !== null) {
+            // Old clients get plain ASCII, all others the real name.
+            $ascii = preg_replace('/[^\x20-\x7e]|["\\\\%\/]/', '_', $download);
+            $this->header('Content-Disposition', "attachment; filename=\"$ascii\"; filename*=UTF-8''" . rawurlencode($download));
+        }
         return $this;
+    }
+
+    /**
+     * Server-sent events, for EventSource in browsers. Yield data, or an Event
+     * to give it a name or an id:
+     *
+     *     return $response->events((function () {
+     *         yield ['progress' => 50];
+     *         yield new Event('bye', event: 'done');
+     *     })());
+     *
+     * @param iterable<mixed> $events
+     */
+    public function events(iterable $events): self
+    {
+        $this->header('Cache-Control', 'no-cache')->header('X-Accel-Buffering', 'no');
+
+        return $this->stream((static function () use ($events) {
+            foreach ($events as $event) {
+                yield (string) ($event instanceof Event ? $event : new Event($event));
+            }
+        })(), 'text/event-stream');
     }
 
     /**

@@ -44,7 +44,10 @@ final class App
     private readonly LoggerInterface $logger;
     private readonly string $env;
     private readonly \Closure $createRunner;
+    private readonly Mapper $mapper;
+    private readonly int $maxBodySize;
     private ?ServerRunner $runner = null;
+    private ?Hub $testHub = null;
     private bool $running = false;
     private ?string $openApi = null;
     /** @var list<callable> */
@@ -64,6 +67,7 @@ final class App
      * @param LoggerInterface|null $logger Default: JSON lines on stdout.
      * @param bool $accessLog Log every request. Errors are always logged.
      * @param array<string, mixed> $settings Passed to OpenSwoole\Server::set(), over the defaults.
+     * @param array<string, mixed> $openapi Added to the OpenAPI document: ['servers' => [...], 'info' => ['contact' => [...]]]
      */
     public function __construct(
         private readonly string $title = 'Fastor API',
@@ -81,6 +85,7 @@ final class App
         ?LoggerInterface $logger = null,
         bool $accessLog = true,
         array $settings = [],
+        private readonly array $openapi = [],
     ) {
         // Next to main.php, wherever it was started from.
         $directory = dirname((string) realpath($_SERVER['SCRIPT_FILENAME'] ?? ''));
@@ -90,7 +95,8 @@ final class App
         $this->env = (string) env('FASTOR_ENV', 'production');
         $this->logger = $logger ?? new Logger();
 
-        $mapper = new Mapper();
+        $mapper = $this->mapper = new Mapper();
+        $this->maxBodySize = $maxBodySize;
         $this->router = new Router();
         $this->container = new Container();
         $this->compiler = new ParameterCompiler($this->container);
@@ -215,6 +221,30 @@ final class App
         return $this->changed();
     }
 
+    /**
+     * Fill a class from environment variables or .env, and use it as a dependency.
+     * $databaseUrl is DATABASE_URL, and arrays are separated by commas. What is
+     * missing or invalid stops the start.
+     *
+     * @template T of object
+     * @param class-string<T> $class
+     * @param string $prefix "APP_" for APP_DATABASE_URL.
+     * @return T
+     */
+    public function settings(string $class, string $prefix = ''): object
+    {
+        $settings = Settings::load($class, $prefix, $this->mapper);
+        $this->setDependency($class, $settings);
+
+        return $settings;
+    }
+
+    /** The path of a named route. @see Router::url() */
+    public function url(string $name, array $params = []): string
+    {
+        return $this->router->url($name, $params);
+    }
+
     /** Use an existing object as a dependency. */
     public function setDependency(string $name, mixed $instance): self
     {
@@ -261,8 +291,12 @@ final class App
         ?string $summary = null,
         array $middleware = [],
         array $responses = [],
+        ?string $name = null,
+        ?string $description = null,
+        bool $deprecated = false,
+        array $dependencies = [],
     ): self {
-        $this->router->addRoute($method, $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses);
+        $this->router->addRoute($method, $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses, $name, $description, $deprecated, $dependencies);
         return $this->changed();
     }
 
@@ -323,7 +357,13 @@ final class App
     /** @internal */
     public function hub(): ?Hub
     {
-        return $this->runner?->hub();
+        return $this->runner?->hub() ?? $this->testHub;
+    }
+
+    /** @internal For WebSockets in tests. */
+    public function connectHub(object $server): Hub
+    {
+        return $this->testHub = new Hub($this->kernel, $server, $this->maxBodySize);
     }
 
     /** @internal Called in every worker. */
@@ -393,7 +433,7 @@ final class App
     {
         $this->get($this->openapiUrl, function (Response $response) {
             $this->openApi ??= Json::encode(
-                new OpenApiGenerator($this->container, $this->title, $this->version, $this->description)->generate($this->kernel->endpoints())
+                new OpenApiGenerator($this->container, $this->title, $this->version, $this->description, $this->openapi)->generate($this->kernel->endpoints())
             );
             return $response->end($this->openApi)->header('Content-Type', 'application/json');
         }, ['hidden' => true]);

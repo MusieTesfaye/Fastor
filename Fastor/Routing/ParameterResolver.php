@@ -10,6 +10,7 @@ use Fastor\DependencyInjection\Container;
 use Fastor\Exceptions\ValidationException;
 use Fastor\Http\Request;
 use Fastor\Http\UploadedFile;
+use Fastor\Validation\Dates;
 use Fastor\Validation\Mapper;
 use Fastor\WebSocket\Broadcast;
 
@@ -84,6 +85,7 @@ final class ParameterResolver
                 $args[] = match ($param->source) {
                     Source::Body, Source::QueryObject => $this->resolveObject($param, $request),
                     Source::File => $this->resolveFile($param, $request),
+                    Source::Files => $this->resolveFiles($param, $request),
                     default => $this->resolveScalar($param, $request),
                 };
             } catch (ValidationException $e) {
@@ -143,6 +145,26 @@ final class ParameterResolver
         return $file;
     }
 
+    /** @return list<UploadedFile> */
+    private function resolveFiles(Parameter $param, Request $request): ?array
+    {
+        $files = array_values(array_filter(
+            $request->uploads($param->key),
+            static fn(UploadedFile $file) => $file->error !== UPLOAD_ERR_NO_FILE
+        ));
+        if ($files === []) {
+            return $param->isRequired()
+                ? throw new ValidationException([['path' => $param->key, 'message' => 'At least one file is required']])
+                : $param->default;
+        }
+        if (array_any($files, static fn(UploadedFile $file) => $file->error !== UPLOAD_ERR_OK)) {
+            throw new ValidationException([['path' => $param->key, 'message' => 'The upload failed']]);
+        }
+        $this->validate($param, $files);
+
+        return $files;
+    }
+
     private function resolveScalar(Parameter $param, Request $request): mixed
     {
         $key = $param->key;
@@ -152,6 +174,7 @@ final class ParameterResolver
             Source::PathOrQuery => $request->scope->pathParams[$key] ?? $request->query($key),
             Source::Header => $request->header($key),
             Source::Cookie => $request->cookie($key),
+            Source::BodyField => $request->body()[$key] ?? null,
         };
 
         if ($value === null) {
@@ -164,7 +187,9 @@ final class ParameterResolver
             throw new ValidationException([['path' => $key, 'message' => 'This value is required']]);
         }
 
-        $value = $this->cast($value, $param->type, $key);
+        $value = $param->source === Source::BodyField && !$request->isForm()
+            ? $this->fromJson($value, $param->type, $key)
+            : $this->cast($value, $param->type, $key);
         if ($param->constraints !== []) {
             $this->validate($param, $value);
         }
@@ -201,7 +226,7 @@ final class ParameterResolver
                 'float' => filter_var($value, FILTER_VALIDATE_FLOAT, FILTER_NULL_ON_FAILURE),
                 // '' is falsy for filter_var(), but "?flag=" is not a boolean.
                 'bool' => $value === '' ? null : filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE),
-                default => enum_exists($type) ? $this->castEnum($value, $type) : $this->castDate($value),
+                default => enum_exists($type) ? $this->castEnum($value, $type) : Dates::parse($value),
             };
         }
 
@@ -217,27 +242,32 @@ final class ParameterResolver
         }]]);
     }
 
+    /** JSON has types, so "5" is not a number here. Texts still become dates and enums. */
+    private function fromJson(mixed $value, string $type, string $key): mixed
+    {
+        $fits = match ($type) {
+            'int' => is_int($value),
+            'float' => is_int($value) || is_float($value),
+            'bool' => is_bool($value),
+            'string' => is_string($value),
+            default => is_string($value) || (is_int($value) && enum_exists($type)),
+        };
+        if (!$fits) {
+            $value = []; // Not valid for any of these types, so cast() reports it.
+        }
+
+        return match (true) {
+            $fits && $type === 'float' => (float) $value,
+            $fits && in_array($type, ['int', 'bool', 'string'], true) => $value,
+            default => $this->cast(is_int($value) ? (string) $value : $value, $type, $key),
+        };
+    }
+
     private function castEnum(string $value, string $type): ?\BackedEnum
     {
         $isInt = (string) new \ReflectionEnum($type)->getBackingType() === 'int';
         $value = $isInt ? filter_var($value, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE) : $value;
 
         return $value === null ? null : $type::tryFrom($value);
-    }
-
-    /** Only absolute dates: "tomorrow" is not something a client should send. */
-    private function castDate(string $value): ?\DateTimeImmutable
-    {
-        if (!preg_match('/^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)?)?$/', $value)) {
-            return null;
-        }
-        try {
-            $date = new \DateTimeImmutable($value);
-        } catch (\Exception) {
-            return null;
-        }
-
-        // Reject dates that PHP would roll over, such as February 30.
-        return $date->format('Y-m-d') === substr($value, 0, 10) ? $date : null;
     }
 }

@@ -17,17 +17,18 @@ jobs:
       matrix:
         include:
           - { php: '8.5', extension: openswoole }
-          - { php: '8.5', extension: swoole }
+          - { php: '8.5', extension: swoole-6.3.3 }
           - { php: '8.6', extension: openswoole }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: mbstring, ${{ matrix.extension }}
+          extensions: mbstring, pcntl, posix, ${{ matrix.extension }}
           coverage: none
         env:
           fail-fast: true
+      - run: php --ri openswoole || php --ri swoole
       - run: composer validate --strict
       - run: composer install --no-interaction --no-progress
       - run: php tests/run.php

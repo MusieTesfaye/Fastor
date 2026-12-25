@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Fastor\Validation;
 
 use CuyZ\Valinor\Mapper\MappingError;
+use CuyZ\Valinor\Mapper\Tree\Message\MessageBuilder;
 use CuyZ\Valinor\Mapper\TreeMapper;
 use CuyZ\Valinor\MapperBuilder;
 use Fastor\Exceptions\ValidationException;
@@ -233,6 +234,7 @@ class Mapper
             return;
         }
 
+        $before = count($errors);
         foreach ($this->getValidationPlan($value::class) as [$property, $constraints, $nested]) {
             if (!$property->isInitialized($value)) {
                 continue;
@@ -251,6 +253,17 @@ class Mapper
                 $this->validate($item, $itemPath, $errors);
             }
         }
+
+        if ($value instanceof ValidatesItself && count($errors) === $before) {
+            foreach ($value->errors() as $field => $message) {
+                $errors[] = ['path' => $path === '' ? (string) $field : "$path.$field", 'message' => $message];
+            }
+        }
+    }
+
+    private static function date(string|int|float $value): \DateTimeImmutable
+    {
+        return Dates::fromInput($value) ?? throw MessageBuilder::newError('Must be a valid date')->build();
     }
 
     private function valinor(bool $cast): TreeMapper
@@ -258,7 +271,11 @@ class Mapper
         if (!isset($this->mappers[(int) $cast])) {
             $builder = new MapperBuilder()
                 ->allowSuperfluousKeys()
-                ->allowPermissiveTypes();
+                ->allowPermissiveTypes()
+                ->registerConstructor(
+                    static fn(string|int|float $value): \DateTimeImmutable => self::date($value),
+                    static fn(string|int|float $value): \DateTime => \DateTime::createFromImmutable(self::date($value)),
+                );
             $this->mappers[(int) $cast] = ($cast ? $builder->allowScalarValueCasting() : $builder)->mapper();
         }
 

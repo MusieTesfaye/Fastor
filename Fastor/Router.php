@@ -22,9 +22,9 @@ class Router
 {
     use HttpVerbs;
 
-    /** @var list<array{method: string, path: string, handler: mixed, options: array, middleware: list<callable|string>}> */
+    /** @var list<array{method: string, path: string, handler: mixed, options: array, middleware: list<callable|string>, dependencies: list<string|\Closure>, name: ?string}> */
     private array $routes = [];
-    /** @var list<array{path: string, message: ?callable, open: ?callable, close: ?callable, options: array, middleware: list<callable|string>}> */
+    /** @var list<array{path: string, message: ?callable, open: ?callable, close: ?callable, options: array, middleware: list<callable|string>, dependencies: list<string|\Closure>}> */
     private array $wsRoutes = [];
     /** @var list<array<string, string>> Regular expression of each path parameter, per route. */
     private array $patterns = [];
@@ -36,11 +36,15 @@ class Router
     /**
      * @param list<string> $tags
      * @param list<callable|class-string> $middleware Runs for every route of this router, WebSockets included.
+     * @param list<string|\Closure> $dependencies Run before every handler: [current_user(...)]. For WebSockets, during the handshake.
+     * @param array<int, string> $responses Other responses of all routes, for the documentation.
      */
     public function __construct(
         private readonly string $prefix = '',
         private readonly array $tags = [],
         private readonly array $middleware = [],
+        private readonly array $dependencies = [],
+        private readonly array $responses = [],
     ) {}
 
     public function addRoute(
@@ -54,13 +58,19 @@ class Router
         ?string $summary = null,
         array $middleware = [],
         array $responses = [],
+        ?string $name = null,
+        ?string $description = null,
+        bool $deprecated = false,
+        array $dependencies = [],
     ): self {
         $options += array_filter([
-            'responses' => $responses,
+            'responses' => $responses + $this->responses,
             'response_model' => $response,
             'status' => $status,
             'tags' => $tags !== [] ? $tags : $this->tags,
             'summary' => $summary,
+            'description' => $description,
+            'deprecated' => $deprecated ?: null,
         ], static fn($option) => $option !== null && $option !== []);
 
         $this->routes[] = [
@@ -69,6 +79,8 @@ class Router
             'handler' => $handler,
             'options' => $options,
             'middleware' => [...$this->middleware, ...$middleware],
+            'dependencies' => [...$this->dependencies, ...$dependencies],
+            'name' => $name,
         ];
         $this->dispatcher = null;
         return $this;
@@ -101,6 +113,7 @@ class Router
             'close' => $onClose,
             'options' => $options,
             'middleware' => [...$this->middleware, ...$middleware],
+            'dependencies' => $this->dependencies,
         ];
         $this->wsDispatcher = null;
         return $this;
@@ -112,11 +125,16 @@ class Router
         foreach ($router->routes as $route) {
             $route['path'] = self::join($prefix, $route['path']);
             $route['middleware'] = [...$this->middleware, ...$route['middleware']];
+            $route['dependencies'] = [...$this->dependencies, ...$route['dependencies']];
+            if ($this->responses !== []) {
+                $route['options']['responses'] = ($route['options']['responses'] ?? []) + $this->responses;
+            }
             $this->routes[] = $route;
         }
         foreach ($router->wsRoutes as $route) {
             $route['path'] = self::join($prefix, $route['path']);
             $route['middleware'] = [...$this->middleware, ...$route['middleware']];
+            $route['dependencies'] = [...$this->dependencies, ...$route['dependencies']];
             $this->wsRoutes[] = $route;
         }
 
@@ -161,12 +179,55 @@ class Router
     }
 
     /**
+     * The path of a named route. Parameters that are not in the path become the query string.
+     *
+     * @param array<string, scalar|\Stringable|\BackedEnum|array> $params
+     */
+    public function url(string $name, array $params = []): string
+    {
+        $route = array_find($this->routes, static fn(array $route) => $route['name'] === $name)
+            ?? throw new \InvalidArgumentException("No route is named '$name'.");
+
+        // The longest variant that has all its parameters: optional segments come last.
+        foreach (array_reverse(new Std()->parse($route['path'])) as $variant) {
+            $path = '';
+            $query = $params;
+            foreach ($variant as $part) {
+                if (is_string($part)) {
+                    $path .= $part;
+                    continue;
+                }
+                [$key, $regex] = $part;
+                if (!isset($params[$key])) {
+                    $missing = $key;
+                    continue 2;
+                }
+                $value = (string) ($params[$key] instanceof \BackedEnum ? $params[$key]->value : $params[$key]);
+                if (preg_match("~^(?:$regex)$~D", $value) !== 1) {
+                    throw new \InvalidArgumentException("'$value' does not fit {{$key}} in the path of '$name'.");
+                }
+                // Only a pattern that allows slashes gets here with one.
+                $path .= str_replace('%2F', '/', rawurlencode($value));
+                unset($query[$key]);
+            }
+
+            return $path . ($query === [] ? '' : '?' . http_build_query($query, encoding_type: PHP_QUERY_RFC3986));
+        }
+
+        throw new \InvalidArgumentException("The path of '$name' needs a value for {{$missing}}.");
+    }
+
+    /**
      * Build the dispatchers. Rejects paths that conflict.
      *
      * @internal
      */
     public function boot(): void
     {
+        $names = array_count_values(array_filter(array_column($this->routes, 'name'), is_string(...)));
+        if (($twice = array_search(true, array_map(static fn(int $count) => $count > 1, $names), true)) !== false) {
+            throw new \LogicException("Two routes are named '$twice'.");
+        }
         [$this->dispatcher, $this->patterns] = self::compile($this->routes);
         [$this->wsDispatcher, $this->wsPatterns] = self::compile($this->wsRoutes);
     }

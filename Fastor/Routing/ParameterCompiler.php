@@ -152,7 +152,14 @@ final class ParameterCompiler
                 case Cookie::class:
                     return $make(Source::Cookie, $attribute->newInstance()->name ?? $name);
                 case Body::class:
-                    $listOf = $attribute->newInstance()->listOf;
+                    $body = $attribute->newInstance();
+                    $listOf = $body->listOf === null ? null : ltrim($body->listOf, '\\');
+                    if ($listOf === UploadedFile::class || $type === UploadedFile::class) {
+                        return $make($listOf === null ? Source::File : Source::Files, $body->name ?? $name);
+                    }
+                    if ($listOf === null && $type !== null && $type !== 'array' && $type !== 'mixed' && $this->isInputScalar($type)) {
+                        return $make(Source::BodyField, $body->name ?? $name);
+                    }
                     return $make(Source::Body, signature: match (true) {
                         $listOf !== null => "list<$listOf>",
                         $this->isInputScalar($type) => null,

@@ -9,6 +9,17 @@ what changes for existing apps.
 
 - `UploadedFile` parameters for files in multipart forms, `$request->uploads()` for several, and
   `TestClient::upload()`. They are in the OpenAPI document too.
+- `fastor dev` starts the server again when a file changes.
+- Authentication: `Basic`, `OAuth2`, `PasswordForm`, API keys in cookies, and `optional: true`.
+- `dependencies:` for routers and routes, and `responses:` for routers.
+- `#[Body] string $title` for one field of a body, and `#[Body(listOf: UploadedFile::class)]`.
+- Constraints `Url`, `Uuid`, `GreaterThan`, `LessThan`, `MultipleOf`, `Each` and `Doc`, and the
+  interface `ValidatesItself` for rules about several fields.
+- `$response->events()` for server-sent events, `$app->static()`, and `download:` for files.
+- Named routes with `$app->url()`, `description:`, `deprecated:` and `new App(openapi: [...])`.
+- `$app->settings()` fills a class from the environment.
+- `TrustedProxyMiddleware`, `TrustedHostMiddleware`, `HttpsRedirectMiddleware`, `$request->scheme()`.
+- `TestClient::websocket()`.
 - `fastor --version`.
 - `TestClient` reads the `Cookie` header.
 
@@ -23,6 +34,9 @@ what changes for existing apps.
 
 ### Fixed
 
+- Dates in input classes follow the same rules as query parameters: `2026-01-31` works, and February
+  30 is refused. Before, it silently became March 2.
+- A server took up to 15 seconds to stop, longer than `docker stop` waits. Now it is about one.
 - With Swoole, a worker that reached `maxMemory` crashed instead of being replaced: its running
   requests failed, and shutdown callbacks did not run.
 - A form with files and no other fields was refused with status 415.

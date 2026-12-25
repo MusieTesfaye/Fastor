@@ -15,6 +15,8 @@ final class RawResponse
     public string $content = '';
     /** True when the connection was dropped before the response was complete. */
     public bool $aborted = false;
+    /** @internal */
+    public ?\Closure $onEnd = null;
 
     public function status(int $code): bool
     {
@@ -43,6 +45,7 @@ final class RawResponse
     public function end(string $content = ''): bool
     {
         $this->content .= $content;
+        $this->onEnd !== null && ($this->onEnd)();
         return true;
     }
 

@@ -49,8 +49,9 @@ php vendor/bin/fastor init     # writes a main.php to start from
 
 The framework stays in `vendor/`. Your project is `main.php` and whatever you add to it.
 
-`fastor dev` is for development: it serves `/docs`, shows exception messages, and only listens on
-this computer. `php main.php` and `fastor run [file]` start the server for production, on all
+`fastor dev` is for development: it serves `/docs`, shows exception messages, only listens on this
+computer, and starts again when a `.php` or `.env` file changes (`--no-reload` turns that off; it
+needs the `pcntl` and `posix` extensions, and does not look into `vendor/`). `php main.php` and `fastor run [file]` start the server for production, on all
 interfaces and without the documentation (`new App(docs: true)` turns it on).
 
 Both commands take `--host`, `--port`, `--workers` and `--env`. The defaults come from `FASTOR_HOST`,
@@ -68,6 +69,7 @@ For production, turn on `opcache.enable_cli=1` and `opcache.jit=tracing`.
 | class marked `#[Query]` or `#[Body]` | query string, or body with any method |
 | `#[Query]`, `#[Header]`, `#[Cookie]`, `#[Body]` | what it says; `$userAgent` reads `user-agent` |
 | `#[Body(listOf: Item::class)] array $items` | JSON list of objects |
+| `#[Body] string $title` | one field of a JSON or form body |
 | `UploadedFile $avatar` | file in a multipart form |
 | any other class, `#[Depends(...)]` | dependency injection |
 | `Request`, `Response`, `BackgroundTasks`, `Broadcast`, `App` | the framework |
@@ -84,10 +86,28 @@ to add. An unregistered service is never filled in from the request.
 A JSON body needs `Content-Type: application/json`. Input classes must not have private properties
 unless they have a constructor, because input would be able to set them.
 
-Constraints are `Email`, `Min`, `Max`, `Range` and `Pattern`. They work on properties, also of
+Constraints are `Email`, `Url`, `Uuid`, `Pattern`, `Min`, `Max`, `Range`, `GreaterThan`, `LessThan`,
+`MultipleOf`, and `Each` for the items of a list: `#[Each(new Email)] array $to`.
+`#[Doc('Shown on the invoice', example: 'ACME')]` only adds to the documentation. They work on properties, also of
 nested objects, and on parameters: `#[Range(1, 100)] int $limit = 20`. Implement
 `Fastor\Validation\Constraint` for your own. PHPDoc types such as `list<Item>` and
 `non-empty-string` are enforced as well, by [Valinor](https://github.com/CuyZ/Valinor).
+
+Dates are written as `2026-01-31` or `2026-01-31T10:00:00Z`. Without a time zone, that of the server counts.
+
+Rules about several fields go into the class:
+
+```php
+class Booking implements ValidatesItself
+{
+    public function __construct(public DateTimeImmutable $from, public DateTimeImmutable $to) {}
+
+    public function errors(): array
+    {
+        return $this->to > $this->from ? [] : ['to' => 'Must be after from'];
+    }
+}
+```
 
 ### Files
 
@@ -98,7 +118,7 @@ $app->post('/avatar', function (#[Max(500_000)] UploadedFile $avatar, Profile $p
 ```
 
 The other fields of the form fill in the body class. Use `?UploadedFile` for an optional file, and
-`$request->uploads('photos')` for a field with several. `$name` and `$type` are what the client
+`#[Body(listOf: UploadedFile::class)] array $photos` for a field with several. `$name` and `$type` are what the client
 claims: do not use them as a path, or to decide whether a file is safe. The whole request is limited
 to 2 MB, unless you raise `new App(maxBodySize: ...)`.
 
@@ -115,6 +135,18 @@ Return a `Response` for anything else (`html`, `text`, `file`, `redirect`, `cook
 `yield` strings to stream them. `abort(404, 'Not Found')` stops with an error, and
 `$app->exceptionHandler(MyException::class, fn($e) => ...)` handles your own exceptions, with status
 500 (422 for a `ValidationException`) unless you set another.
+
+Server-sent events go to an `EventSource` in the browser. Use `Event` to give one a name or an id:
+
+```php
+$app->get('/progress', fn(Response $response) => $response->events((function () {
+    yield ['percent' => 50];
+    yield new Event('finished', event: 'done');
+})()));
+```
+
+`$app->static('/assets', __DIR__ . '/public')` serves a directory, without PHP files and those that
+start with a dot. `$response->file($path, download: 'report.pdf')` has browsers save a file.
 
 When a client chooses which file to send, always pass the directory: `$response->file($name, root: $dir)`.
 
@@ -143,6 +175,42 @@ $app->get('/me', fn(#[Depends(current_user(...))] User $user) => $user, response
 ```
 
 Mistakes, such as a dependency that does not exist, stop the server at startup.
+
+### Security
+
+These read what the client sends, and describe it in `/docs`. Checking it is up to you.
+
+| Register as `auth` | `#[Auth]` gives |
+|---|---|
+| `new Bearer()` | the token |
+| `OAuth2::password(tokenUrl: '/token')`, `OAuth2::authorizationCode(...)` | the token. `/docs` can log in |
+| `new Basic()` | `BasicCredentials`, with `matches($name, $password)` |
+| `new ApiKey('X-API-Key')`, also in a `'cookie'` or the `'query'` | the key |
+
+With `optional: true`, clients that send nothing get null instead of a 401. `PasswordForm` is the form
+that OAuth2 clients send to the token route.
+
+Routers and routes can require a dependency without using its value:
+
+```php
+$admin = new Router(prefix: '/admin', dependencies: [only_admins(...)], responses: [403 => 'Not an admin']);
+```
+
+It runs before the parameters are validated. For WebSockets, it runs during the handshake.
+
+### Settings
+
+```php
+class Settings
+{
+    public function __construct(public string $databaseUrl, public int $poolSize = 16, public array $origins = []) {}
+}
+
+$settings = $app->settings(Settings::class); // DATABASE_URL, POOL_SIZE, ORIGINS=a,b
+```
+
+They come from the environment or `.env`, and handlers can take them as a parameter. The server does
+not start when one is missing or invalid.
 
 ### Database connections
 
@@ -191,6 +259,15 @@ $app->addMiddleware(function (Request $request, callable $next) {
     return $response->header('X-Request-Id', $request->id());
 });
 ```
+
+Included as well: `SecurityHeadersMiddleware`, `TrustedHostMiddleware(['example.com', '*.example.com'])`
+and `HttpsRedirectMiddleware`. Behind nginx or a load balancer, add
+`new TrustedProxyMiddleware(['10.0.0.0/8'])` first, or `$request->ip()` is the address of the proxy.
+
+Routes can have a name: `$app->get('/users/{id}', ..., name: 'user')`, then
+`$app->url('user', ['id' => 5, 'tab' => 'posts'])` is `/users/5?tab=posts`. In the documentation,
+the name is the operation id. `description:`, `deprecated: true` and `new App(openapi: ['servers' => [...]])`
+add to it.
 
 Each route has one path: with or without a slash at the end, the other one redirects to it.
 
@@ -258,6 +335,16 @@ $client->json('POST', '/signup', ['email' => 'a@b.co', 'age' => 30])->assertStat
 
 `$client->upload('/avatar', ['avatar' => 'cat.png'])` sends files, and a `Cookie` header sends cookies.
 `resetOverrides()` brings the original dependencies back.
+
+WebSockets work too, broadcasts between clients included:
+
+```php
+$ann = $client->websocket('/rooms/red?user=ann');
+$bob = $client->websocket('/rooms/red?user=bob');
+$ann->send('hello');
+$bob->receiveJson(); // ['event' => 'message', 'data' => ['from' => 'ann', 'text' => 'hello']]
+$client->websocket('/rooms/red')->response->assertStatus(401);
+```
 
 ## Logging
 
