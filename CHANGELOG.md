@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-26
 
 The core was rebuilt for PHP 8.5 and 8.6. "Upgrading from 0.1" in the [README](README.md) lists
 what changes for existing apps.
