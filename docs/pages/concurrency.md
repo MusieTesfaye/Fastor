@@ -39,6 +39,36 @@ nothing that you did not declare with `singleton()`.
 
 Two requests on one database connection mix up their results. Use a [pool](database.md).
 
+## See it yourself
+
+Two requests that wait one second each, in one worker:
+
+```php skip
+$app->get('/wait', function () {
+    sleep(1);
+    return 'done';
+});
+```
+
+```bash
+time (curl -s localhost:8000/wait & curl -s localhost:8000/wait & wait)
+```
+
+This takes one second and not two. With `for ($i = 0; $i < 1e9; $i++);` in place of `sleep(1)`, they run one
+after another, if they reach the same worker.
+
+## What gives way to others
+
+| Waits without blocking | Blocks the worker |
+|---|---|
+| PDO for MySQL, `mysqli`, `phpredis` | `mongodb` and other extensions with their own network code |
+| curl, `file_get_contents()`, sockets | long calculations |
+| `sleep()`, `usleep()` | `password_hash()` |
+| reading and writing files | |
+
+PDO for PostgreSQL and SQLite depends on the extension and how it was built. For Swoole, `php --ri swoole`
+lists `coroutine_pgsql` and `coroutine_sqlite`. Or test it as above, with `SELECT pg_sleep(1)`.
+
 ## Memory
 
 Fastor frees everything about a request when it ends. A list in a static property that only grows is

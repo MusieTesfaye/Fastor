@@ -1,6 +1,10 @@
 # Dependencies
 
-A handler can ask for services the same way it asks for input: as a parameter.
+A handler can ask for services the same way it asks for input: as a parameter. Fastor creates what is
+needed, passes it, and cleans up. This is called dependency injection. It keeps shared logic, database
+connections and logins out of your handlers, and makes them easy to replace in tests.
+
+## Classes
 
 ```php
 class Clock
@@ -31,11 +35,15 @@ GET /greet/ann
 "Good afternoon, ann"
 ```
 
-Nothing was registered here. Fastor creates classes itself, along with what their constructors need.
+Nothing was registered here. Fastor saw that `Greeter` needs a `Clock`, and created both.
 
 ## When a class needs setting up
 
+A server address or a password cannot be guessed. Register a function that creates the object:
+
 ```php
+use Fastor\Http\Request;
+
 class Mailer
 {
     public function __construct(public string $server) {}
@@ -45,8 +53,6 @@ class Tenant
 {
     public function __construct(public string $name) {}
 }
-
-use Fastor\Http\Request;
 
 $app->singleton(Mailer::class, fn() => new Mailer('smtp://localhost'));
 $app->provide(Tenant::class, fn(Request $request) => new Tenant($request->header('x-tenant', 'default')));
@@ -62,86 +68,78 @@ X-Tenant: acme
 ["smtp://localhost", "acme"]
 ```
 
+These functions have parameters too, and can ask for the request or for other services.
+
+## How long things live
+
 | | Lives | Use it for |
 |---|---|---|
 | not registered | one request | classes that need nothing special |
 | `provide()` | one request | anything about the user or the request |
-| `singleton()` | as long as the worker | clients and configuration without state |
+| `singleton()`, or `#[Singleton]` on the class | as long as the worker | clients and configuration without state |
 
-A singleton that depends on a request does not make sense: the first visitor's data would be shown to
-everyone. The server refuses to start with one.
+Within one request, everyone who asks for a class gets the same object.
 
-## Functions
+!!! warning
+    A singleton serves many requests at the same time. Never keep something about a user in it, and
+    never register a database connection as one. That is what a [pool](database.md) is for.
 
-A dependency can be a function. It has parameters like a handler, and can depend on others.
+If a singleton depends on something that belongs to a request, the server refuses to start. Otherwise the
+first visitor's data would be shown to everyone.
+
+## Interfaces
+
+Depend on an interface, and decide in one place what is behind it:
 
 ```php
-use Fastor\Attributes\Query;
+interface Payments
+{
+    public function charge(int $cents): string;
+}
+
+class TestPayments implements Payments
+{
+    public function charge(int $cents): string
+    {
+        return "charged $cents";
+    }
+}
+
+$app->provide(Payments::class, fn() => new TestPayments());
+$app->post('/pay', fn(Payments $payments) => $payments->charge(500));
+```
+
+```http
+POST /pay
+
+200
+"charged 500"
+```
+
+## Names
+
+For things that are not a class of their own, use a name and `#[Depends]`:
+
+```php
 use Fastor\Depends\Depends;
 
-class Page
-{
-    public function __construct(public int $offset, public int $limit) {}
-}
-
-function page(int $page = 1, int $size = 10): Page
-{
-    return new Page(($page - 1) * $size, $size);
-}
-
-$app->get('/articles', fn(#[Depends(page(...))] Page $page) => $page);
-$app->get('/comments', fn(#[Depends(page(...))] Page $page) => $page);
+$app->singleton('currency', fn() => 'EUR');
+$app->get('/currency', fn(#[Depends('currency')] string $currency) => $currency);
 ```
 
 ```http
-GET /articles?page=3
+GET /currency
 
 200
-{"offset": 20, "limit": 10}
-```
-
-Both routes have `page` and `size` in the documentation now. In one request, the function runs once,
-however many ask for it.
-
-## Clean up afterwards
-
-Use `yield` instead of `return`. The rest runs when the handler is done, before the response is sent.
-If the request failed, the exception appears at the `yield`.
-
-```php
-class Lock
-{
-    public static array $log = [];
-}
-
-$app->provide(Lock::class, function () {
-    Lock::$log[] = 'locked';
-    try {
-        yield new Lock();
-    } finally {
-        Lock::$log[] = 'released';
-    }
-});
-
-$app->get('/locked', fn(Lock $lock) => Lock::$log);
-$app->get('/log', fn() => Lock::$log);
-```
-
-```http
-GET /locked
-
-200
-["locked"]
-```
-
-```http
-GET /log
-
-200
-["locked", "released"]
+"EUR"
 ```
 
 ## Mistakes show at startup
 
 A missing service, a circle of dependencies, a parameter that could come from two places: the server
 does not start, and the message says what to do. No user will find these for you.
+
+## Next
+
+- [Functions as dependencies](dependency-functions.md) share parameters and checks between routes.
+- [Dependencies with cleanup](dependency-cleanup.md) close and release things.

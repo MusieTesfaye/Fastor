@@ -106,3 +106,7 @@ if (demo) {
     $$('[data-request]').forEach((part) => (part.hidden = part.dataset.request !== button.dataset.show))
   }))
 }
+
+// Keep the current page in view in the long navigation
+const current = $('.nav [aria-current]')
+if (current && current.offsetTop > innerHeight - 200) $('.nav').scrollTop = current.offsetTop - innerHeight / 3

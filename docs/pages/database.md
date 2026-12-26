@@ -69,6 +69,117 @@ $pool = new Pool(
 );
 ```
 
+## Create, read, update, delete
+
+A whole resource, on top of the same pool:
+
+```php
+class NewNote
+{
+    public function __construct(#[Fastor\Validation\Attributes\Max(200)] public string $text) {}
+}
+
+class Note
+{
+    public int $id;
+    public string $text;
+}
+
+class Notes
+{
+    public function __construct(private PDO $db)
+    {
+        $db->exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT)'); // Yours is in a migration.
+    }
+
+    public function all(int $limit, int $after): array
+    {
+        $query = $this->db->prepare('SELECT * FROM notes WHERE id > ? ORDER BY id LIMIT ?');
+        $query->execute([$after, $limit]);
+        return $query->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function find(int $id): array
+    {
+        $query = $this->db->prepare('SELECT * FROM notes WHERE id = ?');
+        $query->execute([$id]);
+        return $query->fetch(PDO::FETCH_ASSOC) ?: abort(404, 'No such note');
+    }
+
+    public function create(string $text): array
+    {
+        $this->db->prepare('INSERT INTO notes (text) VALUES (?)')->execute([$text]);
+        return $this->find((int) $this->db->lastInsertId());
+    }
+
+    public function update(int $id, string $text): array
+    {
+        $this->db->prepare('UPDATE notes SET text = ? WHERE id = ?')->execute([$text, $id]);
+        return $this->find($id);
+    }
+
+    public function delete(int $id): void
+    {
+        $this->find($id);
+        $this->db->prepare('DELETE FROM notes WHERE id = ?')->execute([$id]);
+    }
+}
+
+use Fastor\Router;
+
+$notes = new Router(prefix: '/notes', tags: ['notes']);
+$notes->get('/', fn(Notes $notes, int $limit = 20, int $after = 0) => $notes->all($limit, $after), response: 'list<Note>');
+$notes->post('/', fn(NewNote $note, Notes $notes) => $notes->create($note->text), response: Note::class, status: 201);
+$notes->get('/{id}', fn(int $id, Notes $notes) => $notes->find($id), response: Note::class);
+$notes->put('/{id}', fn(int $id, NewNote $note, Notes $notes) => $notes->update($id, $note->text), response: Note::class);
+$notes->delete('/{id}', fn(int $id, Notes $notes) => $notes->delete($id), status: 204);
+$app->include($notes);
+```
+
+```http
+POST /notes
+Content-Type: application/json
+
+{"text": "Buy ink"}
+
+201
+{"id": 1, "text": "Buy ink"}
+```
+
+```http
+PUT /notes/1
+Content-Type: application/json
+
+{"text": "Buy blue ink"}
+
+200
+{"id": 1, "text": "Buy blue ink"}
+```
+
+```http
+GET /notes
+
+200
+[{"id": 1, "text": "Buy blue ink"}]
+```
+
+```http
+DELETE /notes/1
+
+204
+```
+
+```http
+GET /notes/1
+
+404
+{"error": "No such note", "code": 404}
+```
+
+!!! warning
+    Always pass values with `?` and `execute()`. A value that is put into the text of a query lets
+    clients run their own SQL.
+
 ## Transactions
 
 ```php
@@ -115,3 +226,15 @@ code borrow their own:
 ```php
 $app->get('/count', fn() => $pool->use(fn(PDO $db) => (int) $db->query('SELECT count(*) FROM users')->fetchColumn()));
 ```
+
+## Migrations
+
+Don't create tables when the server starts: every worker would try at the same time. Run migrations before
+you start the new version, with a tool such as Phinx or Doctrine Migrations.
+
+## Doctrine and Eloquent
+
+- **Doctrine DBAL and ORM** work with a pool of connections or entity managers. Clear the entity manager
+  before it goes back: `reset: fn($em) => $em->clear()`.
+- **Eloquent** keeps its connection in a static property that all requests share, so requests that run at
+  the same time would use one connection. Prefer a query builder that takes the connection as an argument.

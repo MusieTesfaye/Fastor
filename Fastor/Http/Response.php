@@ -212,7 +212,7 @@ class Response
         return $this->hasBody;
     }
 
-    /** @internal */
+    /** Whether the content is sent as it comes: files, streams and events. */
     public function isStream(): bool
     {
         return $this->stream !== null;

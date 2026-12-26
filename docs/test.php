@@ -99,5 +99,43 @@ foreach ($pages as $page) {
     }
 }
 
+// The reference has every public method that is meant for users.
+if (count($argv) === 1) {
+    $reference = implode('', array_map(file_get_contents(...), glob(__DIR__ . '/pages/reference-*.md')));
+    $classes = [
+        Fastor\App::class, Fastor\Router::class, Fastor\BackgroundTasks::class, Fastor\Http\Request::class,
+        Fastor\Http\Response::class, Fastor\Http\UploadedFile::class, Fastor\Runtime\Pool::class,
+        Fastor\WebSocket\Frame::class, Fastor\WebSocket\Connection::class, Fastor\WebSocket\Broadcast::class,
+        Fastor\Auth\OAuth2::class, Fastor\Auth\BasicCredentials::class, Fastor\Auth\PasswordForm::class,
+        Fastor\Exceptions\HttpException::class, Fastor\Exceptions\ValidationException::class, Fastor\Testing\TestClient::class,
+        Fastor\Testing\TestResponse::class, Fastor\Testing\TestWebSocket::class,
+    ];
+    foreach ($classes as $class) {
+        foreach (new ReflectionClass($class)->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+            if ($method->isInternal() || $method->isConstructor() || str_starts_with($method->name, '__')
+                || $method->getDeclaringClass()->isInternal() || str_contains((string) $method->getDocComment(), '@internal')) {
+                continue;
+            }
+            if (!preg_match("/\\b$method->name\\(/", $reference)) {
+                $failed++;
+                echo "The reference does not have $class::$method->name()\n";
+            }
+        }
+    }
+    foreach (new ReflectionMethod(Fastor\App::class, '__construct')->getParameters() as $option) {
+        if (!str_contains($reference, " \$$option->name`")) {
+            $failed++;
+            echo "The reference does not have the option $option->name\n";
+        }
+    }
+    foreach (glob(__DIR__ . '/../Fastor/{Attributes,Validation/Attributes,Middleware}/*.php', GLOB_BRACE) as $file) {
+        $class = basename($file, '.php');
+        if ($class !== 'MiddlewareStack' && !str_contains($reference, $class)) {
+            $failed++;
+            echo "The reference does not have $class\n";
+        }
+    }
+}
+
 echo $failed === 0 ? "All $blocks examples in " . count($pages) . " pages work\n" : "$failed failed\n";
 exit($failed === 0 ? 0 : 1);

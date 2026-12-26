@@ -170,6 +170,33 @@ class FeaturesTest extends TestCase
         $this->same(['Shown on the invoice', ['ACME']], [$schema['company']['description'], $schema['company']['examples']]);
     }
 
+    /** One "fastor" for all projects, but the version that a project asks for. */
+    public function testCommand()
+    {
+        $project = sys_get_temp_dir() . '/fastor-command-' . bin2hex(random_bytes(4));
+        $own = "$project/vendor/fastor/fastor/Fastor/bin";
+        mkdir("$project/src", recursive: true);
+        $run = function (string $arguments) use ($project): string {
+            return trim((string) shell_exec('cd ' . escapeshellarg("$project/src") . ' && ' . escapeshellarg(PHP_BINARY)
+                . ' ' . escapeshellarg(dirname(__DIR__, 2) . '/Fastor/bin/fastor') . " $arguments 2>&1"));
+        };
+        $this->same(true, str_starts_with($run('--version'), 'Fastor '));
+        $this->same(true, str_contains($run('init'), 'fastor dev'));
+        $this->same(false, str_contains(file_get_contents("$project/src/main.php"), 'vendor'));
+
+        mkdir($own, recursive: true);
+        touch("$project/vendor/autoload.php");
+        file_put_contents("$own/fastor", '<?php echo "own ", basename(dirname($GLOBALS["_composer_autoload_path"], 2)), " $argv[1]";');
+        $this->same('own ' . basename($project) . ' dev', $run('dev'));
+
+        unlink("$own/fastor");
+        unlink("$project/vendor/autoload.php");
+        unlink("$project/src/main.php");
+        foreach ([$own, dirname($own), dirname($own, 2), dirname($own, 3), "$project/vendor", "$project/src", $project] as $directory) {
+            rmdir($directory);
+        }
+    }
+
     /** examples/shop.php is what people try first. */
     public function testShopExample()
     {

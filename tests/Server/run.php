@@ -337,8 +337,8 @@ stop($server);
 if (in_array('reload', $parts, true)) {
 $directory = sys_get_temp_dir() . '/fastor-reload-' . bin2hex(random_bytes(4));
 mkdir($directory);
-$write = fn(string $handler) => file_put_contents("$directory/main.php", '<?php require ' . var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true)
-    . "; \$app = new Fastor\\App(workers: 2); \$app->get('/', $handler); \$app->get('/slow', function () { usleep(9_000_000); return 1; }); \$app->run();");
+$write = fn(string $handler) => file_put_contents("$directory/main.php", '<?php ' // Without vendor/autoload.php: "fastor" loads the framework.
+    . "\$app = new Fastor\\App(workers: 2); \$app->get('/', $handler); \$app->get('/slow', function () { usleep(9_000_000); return 1; }); \$app->run();");
 $ask = fn(string $path = '/', float $timeout = 1) => @file_get_contents('http://127.0.0.1:' . PORT . $path, context: stream_context_create(['http' => ['timeout' => $timeout]]));
 $answers = function (string|false $expected, float $seconds = 8) use ($ask): bool {
     $until = microtime(true) + $seconds;

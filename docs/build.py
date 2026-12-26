@@ -21,11 +21,17 @@ SITE = HERE / '_site'
 REPOSITORY = 'https://github.com/MusieTesfaye/Fastor'
 
 NAV = [
-    ('Tutorial', ['first-steps', 'parameters', 'request-body', 'validation', 'dependencies', 'database',
-                  'security', 'errors', 'testing', 'bigger-apps']),
-    ('Guides', ['concurrency', 'responses', 'files', 'middleware', 'background-tasks', 'websockets',
-                'settings', 'openapi', 'deployment']),
-    ('Reference', ['reference-app', 'reference-attributes', 'reference-request', 'reference-cli']),
+    ('Tutorial', ['first-steps', 'php-types', 'path-parameters', 'query-parameters', 'headers-cookies', 'request-body',
+                  'nested-data', 'validation', 'response-models', 'status-codes', 'errors', 'files', 'dependencies',
+                  'dependency-functions', 'dependency-cleanup', 'database', 'security', 'login', 'middleware', 'cors',
+                  'background-tasks', 'bigger-apps', 'testing']),
+    ('Guides', ['concurrency', 'responses', 'the-request', 'websockets', 'lifecycle', 'settings', 'openapi', 'logging',
+                'performance', 'deployment']),
+    ('Recipes', ['recipe-pagination', 'recipe-rate-limit', 'recipe-etag', 'recipe-http-client', 'recipe-frontend',
+                 'recipe-private-docs']),
+    ('Reference', ['reference-app', 'reference-router', 'reference-attributes', 'reference-request', 'reference-response',
+                   'reference-security', 'reference-middleware', 'reference-websocket', 'reference-pool',
+                   'reference-errors', 'reference-testing', 'reference-cli']),
     ('Moving to Fastor', ['from-fastapi', 'upgrading']),
 ]
 ORDER = ['index'] + [page for _, pages in NAV for page in pages]
@@ -155,8 +161,9 @@ def main():
         page = pages[name]
         nav = ''
         for group, names in NAV:
-            links = ''.join(f'<li><a href="{n}.html"{" aria-current=page" if n == name else ""}>{html.escape(pages[n]["title"])}</a></li>' for n in names)
-            nav += f'<h2>{group}</h2><ul>{links}</ul>'
+            links = ''.join(f'<li><a href="{n}.html"{" aria-current=page" if n == name else ""}>{html.escape(pages[n]["title"].removeprefix("Recipe: ").capitalize() if group == "Recipes" else pages[n]["title"])}</a></li>' for n in names)
+            # Without scripts, <details> still opens and closes.
+            nav += f'<details{" open" if name in names or (name == "index" and group == "Tutorial") else ""}><summary>{group}</summary><ul>{links}</ul></details>'
         headings = [h for token in page['toc'] for h in token['children']]
         toc = ''
         if name != 'index' and len(headings) > 1:

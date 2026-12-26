@@ -100,8 +100,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
   max-width: 86rem; margin: 0 auto; padding: 2rem clamp(1rem, 3vw, 2.5rem) 5rem;
 }
 .nav, .toc { align-self: start; position: sticky; top: 5rem; max-height: calc(100vh - 6rem); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--rule) transparent; font-size: .95rem; line-height: 1.4; }
-.nav h2, .toc h2 { margin: 0 0 .4rem; font-size: .95rem; font-weight: 700; }
-.nav ul, .toc ul { list-style: none; margin: 0 0 1.5rem; padding: 0; }
+.nav summary { padding: .3rem 0; font-weight: 700; cursor: pointer; }
+.nav details { margin-bottom: .5rem; }
+.toc h2 { margin: 0 0 .4rem; font-size: .95rem; font-weight: 700; }
+.nav ul, .toc ul { list-style: none; margin: 0 0 1rem; padding: 0; }
 .nav a, .toc a { display: block; padding: .28rem .6rem; margin-left: -.6rem; color: var(--quiet); text-decoration: none; border-radius: 3px; }
 .nav a:hover, .toc a:hover { color: var(--ink); text-decoration: underline; }
 .nav a[aria-current] { color: var(--ink); background: var(--panel-deep); font-weight: 600; }

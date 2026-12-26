@@ -171,7 +171,7 @@ class Router
         return $this;
     }
 
-    /** Options of the route that would handle a request. */
+    /** @internal Options of the route that would handle a request. */
     public function preMatch(string $method, string $uri): array
     {
         [$index] = $this->match($method, $uri);

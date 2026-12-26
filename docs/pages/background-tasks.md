@@ -30,6 +30,37 @@ Content-Type: application/json
 Tasks run one after another. When the request fails, they are dropped: nobody gets a welcome for an
 account that was not created. An exception in a task is logged, and the next task runs.
 
+## Tasks with services
+
+`add()` takes any callable, and the values to call it with. Pass the service that does the work:
+
+```php
+class Mailer
+{
+    public function send(string $to, string $subject): void {}
+}
+
+$app->post('/orders', function (Mailer $mailer, BackgroundTasks $tasks) {
+    $tasks->add($mailer->send(...), 'ann@example.com', subject: 'Thank you');
+    return ['ok' => true];
+}, status: 201);
+```
+
+Give a task the data it needs, such as an id or a text, and not the request.
+
+## In dependencies
+
+`BackgroundTasks` can be a parameter of a dependency too. All tasks of a request go into the same list:
+
+```php
+function audit(BackgroundTasks $tasks): void
+{
+    $tasks->add(fn() => null); // Writes who did what.
+}
+
+$app->delete('/items/{id}', fn(int $id) => null, status: 204, dependencies: [audit(...)]);
+```
+
 ## Connections
 
 Dependencies with `yield`, such as a pooled connection, are returned before the tasks run. Borrow one in

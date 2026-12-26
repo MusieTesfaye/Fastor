@@ -1,35 +1,60 @@
-# Request and Response
+# Request
 
-Parameters are usually enough. These objects are for the rest.
+`Fastor\Http\Request`. Take it as a parameter, or call `request()`.
 
-## Request { #request }
+[Parameters](path-parameters.md) are usually enough, and are validated. This is for the rest.
 
-| Method | |
+## Address { #address }
+
+| Method | Returns |
 |---|---|
-| `method()`, `uri()` | `GET`, and the path without the query |
-| `query($name)`, `path($name)`, `post($name)` | one value, or all without a name |
-| `header($name)`, `headers()`, `cookie($name)`, `cookies()` | |
-| `json()`, `body()`, `rawContent()` | the body: decoded JSON, JSON or form, or as it came |
-| `uploads($name)` | a list of `UploadedFile` |
-| `ip()`, `scheme()` | of the client. [Behind a proxy](middleware.md#behind-a-proxy) this needs middleware |
-| `id()` | unique, and also in the logs |
-| `getAttribute($name)`, `setAttribute($name, $value)` | your own data, from middleware to handler |
-| `swoole()` | the object of the server extension |
+| `method(): string` | `GET`, `POST` and so on |
+| `uri(): string` | the path without the query |
+| `query(?string $key, mixed $default)` | one value of the query, or all without a key |
+| `path(?string $key, mixed $default)` | one path parameter, or all |
+| `scheme(): string` | `http` or `https`. [Behind a proxy](middleware.md#behind-a-proxy) this needs middleware |
+| `ip(): ?string` | the address of the client. The same applies |
 
-## Response { #response }
+## Headers and cookies { #headers }
 
-All return the response, so calls can be chained.
-
-| Method | |
+| Method | Returns |
 |---|---|
-| `json($data)`, `html($html)`, `text($text)` | set the body |
-| `status($code)`, `header($name, $value)` | |
-| `append($name, $value)` | add to a header with several values, such as `Vary` |
-| `cookie($name, $value, $expire, $path, $domain, $secure, $httponly, $samesite)` | |
-| `redirect($url, $code)` | |
-| `file($path, $contentType, $root, $download)` | |
-| `stream($chunks, $contentType)`, `events($events)` | send as it comes |
+| `header(string $key, mixed $default)` | one header. Upper and lower case don't matter |
+| `headers(): array` | all, with names in lower case |
+| `cookie(string $key, mixed $default)` | one cookie |
+| `cookies(): array` | all |
+
+## Body { #body }
+
+| Method | Returns |
+|---|---|
+| `json(): array` | the decoded JSON. Answers 400 or 415 if it is none |
+| `post(?string $key, mixed $default)` | one field of a form, or all |
+| `body(): array` | JSON or form, whatever was sent |
+| `isForm(): bool` | whether it is a form |
+| `rawContent(): string` | the bytes as they came |
+| `uploads(string $key): array` | the files of one field, as [`UploadedFile`](#uploadedfile) |
+| `files(): array` | all files, as the server extension reports them |
+
+## Along the way { #attributes }
+
+| Method | Meaning |
+|---|---|
+| `id(): string` | unique for each request, and also in the logs |
+| `setAttribute(string $name, mixed $value)` | keep something for later, in middleware |
+| `getAttribute(string $name, mixed $default)` | read it again |
+| `swoole(): object` | the request of the server extension |
 
 ## UploadedFile { #uploadedfile }
 
-`$name`, `$type`, `$size` and `$path`. `contents()` reads it, and `moveTo($target)` keeps it.
+`Fastor\Http\UploadedFile`. See [Forms and uploads](files.md).
+
+| Property or method | Meaning |
+|---|---|
+| `string $name` | the name the client gave. Never use it as a path |
+| `string $type` | the type the client claims |
+| `int $size` | in bytes |
+| `string $path` | where it is until the request ends |
+| `int $error` | 0, or one of PHP's `UPLOAD_ERR_` constants |
+| `contents(): string` | everything in it |
+| `moveTo(string $target): void` | keep it |

@@ -65,12 +65,12 @@ User-Agent: shop/2.0
 
 ```bash
 pecl install openswoole
-composer require fastor/fastor
-php vendor/bin/fastor init
-php vendor/bin/fastor dev
+composer global require fastor/fastor
+fastor init
+fastor dev
 ```
 
-Needs PHP 8.5 or newer. [First steps](first-steps.md) explains each line, and
+Needs PHP 8.5 or newer. Your project is one file, without a `vendor` directory. [First steps](first-steps.md) explains each line, and
 [Coming from FastAPI](from-fastapi.md) is a shortcut if you know that one.
 
 ## What you get

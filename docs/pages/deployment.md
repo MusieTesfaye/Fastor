@@ -1,11 +1,14 @@
 # Deployment
 
-Start the file itself, or use `fastor run`. Both listen on all interfaces, run one worker per CPU core,
-and hide the documentation and the messages of exceptions.
+`fastor run` starts the server for production. It listens on all interfaces, runs one worker per CPU core,
+and hides the documentation and the messages of exceptions.
 
 ```bash
-php main.php
+fastor run
 ```
+
+Add Fastor to the project first, with `composer require fastor/fastor`. The version is in `composer.lock`
+then, and the server gets the one you tested.
 
 ## Settings of PHP
 
@@ -27,15 +30,18 @@ RUN pecl install openswoole && docker-php-ext-enable openswoole \
         > /usr/local/etc/php/conf.d/fastor.ini
 
 WORKDIR /app
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+COPY composer.json composer.lock ./
+RUN apt-get update && apt-get install -y --no-install-recommends unzip \
+    && composer install --no-dev --optimize-autoloader && rm -rf /var/lib/apt/lists/*
 COPY . .
 
 USER www-data
 EXPOSE 8000
-CMD ["php", "main.php"]
+CMD ["vendor/bin/fastor", "run"]
 ```
 
-Run `composer install --no-dev --optimize-autoloader` before you build the image, or in a stage of its
-own.
+Add `vendor`, `.env` and `.git` to `.dockerignore`, or they end up in the image.
 
 When it is stopped, the server lets running requests finish, for up to 10 seconds. `docker stop` also
 waits 10 seconds. Give it a little more with `docker stop --time 15` if your requests take long.
@@ -49,7 +55,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/srv/api
-ExecStart=/usr/bin/php main.php
+ExecStart=/srv/api/vendor/bin/fastor run
 Environment=FASTOR_HOST=127.0.0.1 PORT=8000
 User=www-data
 Restart=always

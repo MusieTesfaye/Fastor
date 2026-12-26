@@ -3,15 +3,13 @@
 /**
  * A small shop, to try every kind of request in Swagger UI:
  *
- *     php Fastor/bin/fastor dev examples/shop.php
+ *     fastor dev examples/shop.php
  *
  * Then open http://localhost:8000/docs. If the documentation was built with
  * "python3 docs/build.py --api /docs", it is there too, at /guide/index.html.
  */
 
 declare(strict_types=1);
-
-require __DIR__ . '/../vendor/autoload.php';
 
 use Fastor\App;
 use Fastor\Attributes\Auth;

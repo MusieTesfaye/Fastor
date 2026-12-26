@@ -21,6 +21,64 @@ Middleware can be a class with `__invoke(Request $request, callable $next)`. Giv
     For "only logged-in users", use [dependencies](security.md#protect-a-group-of-routes). They know
     the user, and show up in the documentation.
 
+## In which order
+
+```php
+class Trail
+{
+    public static array $log = [];
+}
+
+$app->get('/trail', fn() => Trail::$log[] = 'handler', middleware: [
+    function (Request $request, callable $next) {
+        Trail::$log[] = 'outer in';
+        $response = $next($request);
+        Trail::$log[] = 'outer out';
+        return $response;
+    },
+    function (Request $request, callable $next) {
+        Trail::$log[] = 'inner in';
+        $response = $next($request);
+        Trail::$log[] = 'inner out';
+        return $response;
+    },
+]);
+$app->get('/trail/log', fn() => Trail::$log);
+```
+
+```http
+GET /trail
+
+200
+"handler"
+```
+
+```http
+GET /trail/log
+
+200
+["outer in", "inner in", "handler", "inner out", "outer out"]
+```
+
+The order is: middleware of the app, of the router, of the route, then `dependencies`, then the handler.
+
+## Refuse a request
+
+Don't call `$next`. Throw, or return a response:
+
+```php
+$app->get('/closed', fn() => 'open', middleware: [
+    fn(Request $request, callable $next) => date('Y') > 2000 ? abort(503, 'Closed for repairs') : $next($request),
+]);
+```
+
+```http
+GET /closed
+
+503
+{"error": "Closed for repairs", "code": 503}
+```
+
 ## Included
 
 ```php
@@ -35,7 +93,7 @@ $app->addMiddleware(new SecurityHeadersMiddleware());
 
 | Class | What it does |
 |---|---|
-| `CorsMiddleware` | lets scripts of other websites use the API |
+| [`CorsMiddleware`](cors.md) | lets scripts of other websites use the API |
 | `SecurityHeadersMiddleware` | sets `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` |
 | `TrustedHostMiddleware` | refuses requests for other hosts: `['example.com', '*.example.com']` |
 | `HttpsRedirectMiddleware` | redirects http to https |

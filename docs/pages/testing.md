@@ -61,6 +61,60 @@ $app->resetOverrides();
 
 `$client->app` is the app when you don't have it at hand.
 
+## A whole test class
+
+With PHPUnit, installed by `composer require --dev phpunit/phpunit`:
+
+```php skip
+final class ApiTest extends PHPUnit\Framework\TestCase
+{
+    private TestClient $client;
+
+    protected function setUp(): void
+    {
+        $this->client = TestClient::load(__DIR__ . '/../main.php');
+        $this->client->app->override(current_user(...), fn() => new User('ann'));
+    }
+
+    public function testGreets(): void
+    {
+        $response = $this->client->json('POST', '/greet', ['name' => 'Ann'])->assertStatus(200);
+
+        self::assertSame(['hello' => 'Ann'], $response->json());
+    }
+
+    public function testNeedsAName(): void
+    {
+        $response = $this->client->json('POST', '/greet')->assertStatus(422);
+
+        self::assertSame('name', $response->json()['details'][0]['path']);
+    }
+}
+```
+
+## Test the refusals
+
+Most bugs in APIs are about what should *not* work. For each route, test one request without a login, one
+from the wrong user, and one with invalid data:
+
+```php after
+$client->get('/me')->assertStatus(401);
+$client->json('POST', '/greet', ['name' => ['not', 'a', 'text']])->assertStatus(422);
+```
+
+## A database
+
+Give tests one of their own. SQLite in memory is quick, if your queries work there:
+
+```php skip
+$pool = new Pool(function () {
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->exec(file_get_contents(__DIR__ . '/schema.sql'));
+    return $pdo;
+}, size: 1);
+$client->app->override(PDO::class, $pool->lease(...));
+```
+
 ## Forms, files and cookies
 
 ```php skip

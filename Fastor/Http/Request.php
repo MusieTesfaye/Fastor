@@ -182,6 +182,7 @@ class Request
         return $this->virtualRawContent ?? ($this->raw->rawContent() ?: '');
     }
 
+    /** @internal */
     public function setVirtualRawContent(string $content): self
     {
         $this->virtualRawContent = $content;

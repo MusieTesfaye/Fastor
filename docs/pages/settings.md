@@ -34,6 +34,26 @@ names of all that are missing or invalid. Values are not in that message, becaus
 
 Real environment variables win over `.env`. Don't commit `.env`.
 
+## Files for each environment
+
+| Where | Values come from |
+|---|---|
+| your computer | `.env`, which only you have |
+| tests | variables in `phpunit.xml` or in the shell |
+| production | the environment: Docker, systemd, or your host |
+
+Commit an `.env.example` with all names and harmless values, so that others know what they need.
+
+## In tests
+
+Settings are a dependency like any other:
+
+```php after
+$app->override(Settings::class, fn() => new Settings(beta: true));
+
+assert($client->get('/beta')->getContent() === 'true');
+```
+
 ## Single values
 
 `env('SMTP_URL', 'smtp://localhost')` reads one variable, and turns `true`, `false` and `null` into

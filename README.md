@@ -6,8 +6,6 @@ signatures are the validation, the dependency injection and the documentation.
 ```php
 <?php
 
-require __DIR__ . '/vendor/autoload.php';
-
 use Fastor\App;
 use Fastor\Validation\Attributes\{Email, Range};
 
@@ -29,7 +27,7 @@ $app->run();
 ```
 
 ```bash
-vendor/bin/fastor dev
+fastor dev
 ```
 
 Open [localhost:8000/docs](http://localhost:8000/docs) for the generated documentation.
@@ -45,16 +43,19 @@ Learn Fastor step by step in the [tutorial](docs/pages/first-steps.md).
 
 ```bash
 pecl install openswoole        # or swoole
-composer require fastor/fastor
-php vendor/bin/fastor init     # writes a main.php to start from
+composer global require fastor/fastor
+fastor init                    # writes a main.php to start from
+fastor dev
 ```
 
-The framework stays in `vendor/`. Your project is `main.php` and whatever you add to it.
+Your project is `main.php` and whatever you add to it. It needs no `vendor` directory. When it has one,
+`fastor` loads its packages, and uses the version of Fastor in there if there is one. That is best for
+deployments: `composer require fastor/fastor`.
 
 `fastor dev` is for development: it serves `/docs`, shows exception messages, only listens on this
 computer, and starts again when a `.php` or `.env` file changes (`--no-reload` turns that off; it
-needs the `pcntl` and `posix` extensions, and does not look into `vendor/`). `php main.php` and `fastor run [file]` start the server for production, on all
-interfaces and without the documentation (`new App(docs: true)` turns it on).
+needs the `pcntl` and `posix` extensions, and does not look into `vendor/`). `fastor run [file]` starts
+the server for production, on all interfaces and without the documentation (`new App(docs: true)` turns it on).
 
 Both commands take `--host`, `--port`, `--workers` and `--env`. The defaults come from `FASTOR_HOST`,
 `PORT`, `FASTOR_WORKERS` and `FASTOR_ENV`, which can also be in a `.env` file next to `main.php`.

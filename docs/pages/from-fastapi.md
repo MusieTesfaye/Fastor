@@ -17,7 +17,7 @@ The ideas are the same. This is where things are.
 | `HTTPException(404, "...")` | `abort(404, '...')` |
 | `APIRouter` | [`Router`](bigger-apps.md) |
 | `BackgroundTasks` | [`BackgroundTasks`](background-tasks.md) |
-| `lifespan` | `$app->onStartup()`, `$app->onShutdown()` |
+| `lifespan` | [`$app->onStartup()`, `$app->onShutdown()`](lifecycle.md) |
 | `BaseSettings` | [`$app->settings()`](settings.md) |
 | `TestClient` | [`TestClient`](testing.md) |
 | `app.dependency_overrides` | `$app->override()` |

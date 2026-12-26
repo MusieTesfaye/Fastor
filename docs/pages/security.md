@@ -76,38 +76,8 @@ Authorization: Bearer token-ann
 
 ## Log in with a password
 
-`OAuth2::password()` expects a bearer token as well, and tells `/docs` where to get one. The form
-there then works.
-
-```php reset
-use Fastor\Attributes\Auth;
-use Fastor\Auth\OAuth2;
-use Fastor\Auth\PasswordForm;
-
-$app->provide('auth', OAuth2::password(tokenUrl: '/token'));
-
-$app->post('/token', function (PasswordForm $form) {
-    static $hash = null;
-    $hash ??= password_hash('wonderland', PASSWORD_DEFAULT); // Yours are in the database.
-
-    if ($form->username !== 'alice' || !password_verify($form->password, $hash)) {
-        abort(401, 'Wrong name or password');
-    }
-    return ['access_token' => 'token-alice', 'token_type' => 'bearer'];
-});
-
-$app->get('/token-info', fn(#[Auth] string $token) => $token);
-```
-
-```http
-POST /token
-Content-Type: application/x-www-form-urlencoded
-
-username=alice&password=wonderland
-
-200
-{"access_token": "token-alice", "token_type": "bearer"}
-```
+`OAuth2::password(tokenUrl: '/token')` expects a bearer token as well, and tells `/docs` where to get
+one. The form there then works. [A login, step by step](login.md) builds all of it.
 
 ## Other schemes
 
@@ -121,8 +91,139 @@ username=alice&password=wonderland
 With `optional: true`, a client that sends nothing gives null and not a 401. That is for pages that
 greet users and also work without them.
 
+### Name and password in every request
+
+Browsers show their own dialog for this. It is enough for an internal page behind HTTPS.
+
+```php reset
+use Fastor\Attributes\Auth;
+use Fastor\Auth\Basic;
+use Fastor\Auth\BasicCredentials;
+
+$app->provide('auth', new Basic(realm: 'Statistics'));
+
+$app->get('/statistics', function (#[Auth] BasicCredentials $credentials) {
+    $credentials->matches('admin', env('STATISTICS_PASSWORD', 'demo')) || abort(401);
+    return ['visits' => 12];
+});
+```
+
+```http
+GET /statistics
+Authorization: Basic YWRtaW46ZGVtbw==
+
+200
+{"visits": 12}
+```
+
+`matches()` takes the same time for every wrong answer, so that nobody can guess letter by letter.
+
+### Keys for programs
+
+```php reset
+use Fastor\Attributes\Auth;
+use Fastor\Auth\ApiKey;
+use Fastor\Depends\Depends;
+
+$app->provide('auth', new ApiKey('X-API-Key'));
+
+function customer(#[Auth] string $key): string
+{
+    $customers = [hash('sha256', 'key-of-acme') => 'acme']; // From the database. Never store the key itself.
+    return $customers[hash('sha256', $key)] ?? abort(401, 'Unknown key');
+}
+
+$app->get('/usage', fn(#[Depends(customer(...))] string $customer) => $customer);
+```
+
+```http
+GET /usage
+X-API-Key: key-of-acme
+
+200
+"acme"
+```
+
+### Several schemes
+
+Register each under its own name, and ask for them with `#[Depends]`:
+
+```php reset
+use Fastor\Auth\ApiKey;
+use Fastor\Auth\Bearer;
+use Fastor\Depends\Depends;
+
+$app->provide('token', new Bearer(optional: true));
+$app->provide('key', new ApiKey('X-API-Key', optional: true));
+
+function caller(#[Depends('token')] ?string $token, #[Depends('key')] ?string $key): string
+{
+    return match (true) {
+        $token === 't1' => 'user ann',
+        $key === 'k1' => 'program acme',
+        default => abort(401),
+    };
+}
+
+$app->get('/caller', fn(#[Depends(caller(...))] string $caller) => $caller);
+```
+
+```http
+GET /caller
+X-API-Key: k1
+
+200
+"program acme"
+```
+
+```http
+GET /caller
+
+401
+```
+
+## Cookies for websites
+
+When your own website uses the API, a cookie is the safest place for a token: scripts cannot read it.
+
+```php reset
+use Fastor\Attributes\Auth;
+use Fastor\Auth\ApiKey;
+use Fastor\Http\Response;
+
+$app->provide('auth', new ApiKey('session', in: 'cookie'));
+
+$app->post('/login', fn(Response $response) => $response
+    ->cookie('session', bin2hex(random_bytes(32)), expire: time() + 3600, secure: true)
+    ->json(['ok' => true]));
+$app->get('/account', fn(#[Auth] string $session) => strlen($session));
+```
+
+```http
+GET /account
+Cookie: session=abc
+
+200
+3
+```
+
+Browsers send cookies by themselves, also when another website causes the request. Two defaults protect
+you: `SameSite=Lax` keeps the cookie out of such `POST` requests, and JSON bodies need
+`Content-Type: application/json`, which other websites cannot send without permission. Don't change data in
+`GET` routes, because those are not protected.
+
 ## Browsers
 
 `CorsMiddleware` decides which websites may call the API, and `SecurityHeadersMiddleware` sets the
 usual headers. Both are in [Middleware](middleware.md). Cookies that you set are hidden from scripts
 and other sites by default. Add `secure: true` when you use HTTPS.
+
+## Checklist
+
+- HTTPS everywhere, and `secure: true` for cookies.
+- Passwords with `password_hash()`, never encrypted or as they are.
+- Tokens and keys from `random_bytes()`, and only their hash in the database.
+- `dependencies:` on the router, so that a new route cannot forget the check.
+- Check the owner as well: may *this* user read *this* order?
+- [Limit](recipe-rate-limit.md) how often someone can try to log in.
+- `/docs` stays off in production, or is [behind a login](recipe-private-docs.md).

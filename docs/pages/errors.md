@@ -51,8 +51,54 @@ POST /buy
 {"out_of_stock": "Pen"}
 ```
 
-The handler also gets subclasses, unless those have one themselves. Register one for
-`Fastor\Exceptions\ValidationException` to change how the 422 looks.
+The handler also gets subclasses, unless those have one themselves. The status is 500 unless you set
+another.
+
+## Details for programs
+
+`HttpException` also takes an array, for clients that need more than a text:
+
+```php
+use Fastor\Exceptions\HttpException;
+
+$app->post('/transfer', fn() => throw new HttpException(409, ['reason' => 'balance', 'missing' => 12.5]));
+```
+
+```http
+POST /transfer
+
+409
+{"error": {"reason": "balance", "missing": 12.5}, "code": 409}
+```
+
+## Change the 422
+
+A handler for `ValidationException` decides how invalid input is reported. `getErrors()` has the list.
+
+```php
+use Fastor\Exceptions\ValidationException;
+
+$app->exceptionHandler(ValidationException::class, function (ValidationException $e) {
+    $fields = [];
+    foreach ($e->getErrors() as $error) {
+        $fields[$error['path']][] = $error['message'];
+    }
+    return ['fields' => $fields];
+});
+$app->get('/pages', fn(int $number) => $number);
+```
+
+```http
+GET /pages?number=x
+
+422
+{"fields": {"number": ["Must be an integer"]}}
+```
+
+## Clean up on errors
+
+[Dependencies with `yield`](dependency-cleanup.md#when-the-request-fails) see the exception and can roll
+back. [Background tasks](background-tasks.md) of a failed request don't run.
 
 ## Everything else
 

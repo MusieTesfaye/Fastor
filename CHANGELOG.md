@@ -7,6 +7,8 @@ what changes for existing apps.
 
 ### Added
 
+- One `fastor` command for all projects, installed with `composer global require fastor/fastor`. A project
+  needs no `vendor` directory, and one that has its own Fastor gets that version.
 - Documentation site in `docs/`, with a tutorial, guides and a reference. Its examples are tests.
 - `examples/shop.php`, an API with logins, uploads and validation to try in Swagger UI.
 - `/docs` works without internet access. Swagger UI is part of the package.
@@ -34,6 +36,7 @@ what changes for existing apps.
 - `abort(401)` without a message answers with "Unauthorized" instead of an empty error.
 - An invalid port or number of workers stops the start. Before, `--port abc` meant any free port.
 - The command line writes errors to stderr.
+- `fastor init` writes a `main.php` that does not load `vendor/autoload.php`, for `fastor dev` and `fastor run`.
 
 ### Fixed
 

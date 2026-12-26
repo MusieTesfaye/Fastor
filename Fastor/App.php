@@ -138,6 +138,7 @@ final class App
         return self::$instance ?? new self();
     }
 
+    /** @internal */
     public static function resetInstance(): void
     {
         self::$instance = null;
@@ -349,7 +350,7 @@ final class App
         $this->runner->run($host, $port, $this->router->getWebSocketRoutes() !== []);
     }
 
-    /** Handle a request without a server. See Testing\TestClient. */
+    /** @internal Handle a request without a server. See Testing\TestClient. */
     public function handle(Request $request, Response $response): void
     {
         $this->kernel->handle($request, $response);

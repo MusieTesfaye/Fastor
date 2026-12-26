@@ -59,30 +59,9 @@ Content-Type: application/json
 [3, "Pen", true]
 ```
 
-## Nested data
+## More than one level
 
-Properties can be classes themselves. Say what a list contains in a PHPDoc comment. That is not only
-for the editor: Fastor enforces it.
-
-```php
-class Order
-{
-    /** @param non-empty-list<Item> $items */
-    public function __construct(public string $customer, public array $items) {}
-}
-
-$app->post('/orders', fn(Order $order) => array_sum(array_map(fn(Item $item) => $item->price, $order->items)));
-```
-
-```http
-POST /orders
-Content-Type: application/json
-
-{"customer": "Ann", "items": [{"name": "Pen", "price": 2}, {"name": "Ink", "price": 5.5}]}
-
-200
-7.5
-```
+Properties can be classes and lists themselves. [Nested data](nested-data.md) shows how.
 
 ## Without a class
 
@@ -106,30 +85,44 @@ Content-Type: application/json
 2
 ```
 
-## Decide what goes out
+## Optional fields
 
-Return a class with a password in it, and the password is sent. A response model prevents that: only
-its properties leave the server.
+A property with a default can be left out. To find out whether a client sent `null` or nothing, for a
+`PATCH` route for example, take the body as an array as well:
 
 ```php
-class Account
+class ItemChange
 {
-    public string $email = 'ann@example.com';
-    public string $passwordHash = 'secret';
+    public ?string $name = null;
+    public ?string $note = null;
 }
 
-class AccountOut
-{
-    public string $email;
-}
-
-$app->get('/account', fn() => new Account(), response: AccountOut::class);
-$app->get('/accounts', fn() => [new Account()], response: 'list<AccountOut>');
+$app->patch('/items/{id}', function (int $id, ItemChange $change, #[Body] array $sent) {
+    return array_intersect_key(get_object_vars($change), $sent); // Only what was sent, and validated.
+});
 ```
 
 ```http
-GET /account
+PATCH /items/3
+Content-Type: application/json
+
+{"note": null}
 
 200
-{"email": "ann@example.com"}
+{"note": null}
 ```
+
+## Forms
+
+HTML forms fill the same classes. See [Forms and uploads](files.md).
+
+## Limits
+
+A body can have 2 MB. A larger one is answered with 413. `new App(maxBodySize: 10 * 1024 * 1024)`
+changes that.
+
+## Recap
+
+- A class as a parameter of a `POST`, `PUT` or `PATCH` route is the body.
+- Everything is validated before your code runs, and all mistakes are reported together.
+- What goes out is a separate question. See [Response models](response-models.md).

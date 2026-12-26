@@ -14,7 +14,7 @@ the answer, and a `curl` command that does the same. Authorize logs in, when the
 The repository has an example with logins, uploads and validation:
 
 ```bash
-php Fastor/bin/fastor dev examples/shop.php
+fastor dev examples/shop.php
 ```
 
 The app serves everything that the page needs, so it works without internet access.

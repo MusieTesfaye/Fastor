@@ -34,6 +34,43 @@ $app->post('/photos', fn(#[Body(listOf: UploadedFile::class)] array $photos) => 
 
 The field in the form is `<input type="file" name="photos[]" multiple>`.
 
+## Only some kinds of files
+
+Look into the file. What the client says about it can be wrong.
+
+```php
+$app->post('/pictures', function (UploadedFile $picture) {
+    $type = new finfo(FILEINFO_MIME_TYPE)->file($picture->path);
+    in_array($type, ['image/png', 'image/jpeg', 'image/webp'], true) || abort(415, 'Send a PNG, JPEG or WebP');
+
+    return $type;
+});
+```
+
+```php after
+$client->upload('/pictures', ['picture' => __FILE__])->assertStatus(415);
+```
+
+## Send it from a browser
+
+```html
+<form action="/avatar" method="post" enctype="multipart/form-data">
+  <input name="name">
+  <input name="avatar" type="file">
+  <button>Save</button>
+</form>
+```
+
+With JavaScript, don't set the content type yourself. The browser adds what the server needs to find the
+parts:
+
+```js
+const data = new FormData()
+data.append('name', 'Ann')
+data.append('avatar', input.files[0])
+await fetch('/avatar', { method: 'POST', body: data })
+```
+
 ## Do not trust them
 
 - `$name` and `$type` are what the client claims. Never use the name as a path. Make up your own, as
