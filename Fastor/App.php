@@ -1,84 +1,152 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor;
 
-use OpenSwoole\WebSocket\Server as SwooleServer;
-use OpenSwoole\Http\Request as SwooleRequest;
-use OpenSwoole\Http\Response as SwooleResponse;
-use FastRoute\Dispatcher;
-use Fastor\Http\Request as FastorRequest;
-use Fastor\Http\Response as FastorResponse;
-use Fastor\Validation\Mapper;
-use Fastor\Exceptions\HttpException;
+use Dotenv\Dotenv;
+use Fastor\DependencyInjection\Container;
+use Fastor\DependencyInjection\Definition;
+use Fastor\Http\Json;
+use Fastor\Http\Request;
+use Fastor\Http\Response;
+use Fastor\Http\StaticFiles;
 use Fastor\Logging\Logger;
-use Symfony\Component\Cache\Adapter\AdapterInterface;
-use Symfony\Component\Cache\Adapter\ArrayAdapter;
-use Symfony\Component\Cache\Adapter\FilesystemAdapter;
-use Symfony\Component\Cache\Adapter\RedisAdapter;
-use Symfony\Component\Cache\Adapter\Psr16Adapter;
-use Symfony\Component\Cache\Psr16Cache;
-use Psr\SimpleCache\CacheInterface as Psr16CacheInterface;
+use Fastor\OpenApi\OpenApiGenerator;
+use Fastor\OpenApi\SwaggerUi;
+use Fastor\Routing\HttpVerbs;
+use Fastor\Routing\ParameterCompiler;
+use Fastor\Routing\ParameterResolver;
+use Fastor\Runtime\Engine;
+use Fastor\Runtime\ServerRunner;
+use Fastor\Validation\Mapper;
+use Fastor\WebSocket\Hub;
+use Psr\Log\LoggerInterface;
 
-class App
+/**
+ *     $app = new App(title: 'My API');
+ *     $app->get('/hello/{name}', fn(string $name) => ['hello' => $name]);
+ *     $app->run();
+ *
+ * This class is only the public face: Kernel handles requests, ServerRunner
+ * runs the server, and Container creates dependencies.
+ */
+final class App
 {
+    use HttpVerbs;
+
     private static ?App $instance = null;
-    private ?SwooleServer $server = null;
-    private Router $router;
-    private ParameterResolver $parameterResolver;
-    private Mapper $mapper;
-    private bool $enableHttp = true;
-    private bool $enableWs = true;
-    private string $env;
-    private array $globalMiddleware = [];
-    private array $factories = [];
-    private array $instances = [];
+    private static bool $serverDisabled = false;
+
+    private readonly Router $router;
+    private readonly Container $container;
+    private readonly ParameterCompiler $compiler;
+    private readonly Kernel $kernel;
+    private readonly LoggerInterface $logger;
+    private readonly string $env;
+    private readonly \Closure $createRunner;
+    private readonly Mapper $mapper;
+    private readonly int $maxBodySize;
+    private ?ServerRunner $runner = null;
+    private ?Hub $testHub = null;
     private bool $running = false;
-    private ?string $configuredHost = null;
-    private ?int $configuredPort = null;
-    private bool $enableLogging = true;
-    private bool $debug = false;
-    private Psr16CacheInterface $cache;
-
-    private function __construct()
-    {
-        // Default to file-based cache
-        $this->useFileCache();
-        
-        $this->router = new Router();
-        $this->mapper = new Mapper();
-        $this->parameterResolver = new ParameterResolver($this->mapper);
-        $this->env = env('FASTOR_ENV', 'production');
-        
-        $this->registerDocRoutes();
-    }
-
-    public function isRunning(): bool
-    {
-        return $this->running;
-    }
+    private ?string $openApi = null;
+    /** @var list<callable> */
+    private array $startup = [];
+    /** @var list<callable> */
+    private array $shutdown = [];
 
     /**
-     * Pre-configure host/port before requiring the user's file.
-     * The CLI uses this so $app->run() with no args still respects CLI flags.
+     * @param bool|null $docs Serve the documentation. Default: only in development.
+     * @param bool|null $debug Show the messages of unexpected exceptions to clients. Default: only in development.
+     * @param int|null $workers Worker processes. Default: FASTOR_WORKERS, or one per CPU core.
+     * @param int $maxMemory Megabytes a worker may keep using before it is replaced. 0 to turn it off.
+     * @param int $maxBodySize Largest request body and WebSocket message, in bytes. 413 or a closed connection above it.
+     * @param int $idleTimeout Seconds after which a client that sends nothing is disconnected. 0 to turn it off.
+     * @param list<string>|null $webSocketOrigins Websites that may connect, such as "https://example.com", or "*" for all.
+     *     Default: only the website on the same host.
+     * @param LoggerInterface|null $logger Default: JSON lines on stdout.
+     * @param bool $accessLog Log every request. Errors are always logged.
+     * @param array<string, mixed> $settings Passed to OpenSwoole\Server::set(), over the defaults.
+     * @param array<string, mixed> $openapi Added to the OpenAPI document: ['servers' => [...], 'info' => ['contact' => [...]]]
      */
-    public function configure(?string $host = null, ?int $port = null): self
-    {
-        $this->configuredHost = $host;
-        $this->configuredPort = $port;
-        return $this;
+    public function __construct(
+        private readonly string $title = 'Fastor API',
+        private readonly string $version = '0.1.0',
+        private readonly string $description = '',
+        ?bool $docs = null,
+        private readonly string $docsUrl = '/docs',
+        private readonly string $openapiUrl = '/openapi.json',
+        ?bool $debug = null,
+        ?int $workers = null,
+        int $maxMemory = 256,
+        int $maxBodySize = 2 * 1024 * 1024,
+        int $idleTimeout = 60,
+        ?array $webSocketOrigins = null,
+        ?LoggerInterface $logger = null,
+        bool $accessLog = true,
+        array $settings = [],
+        private readonly array $openapi = [],
+    ) {
+        // Next to main.php, wherever it was started from.
+        $directory = dirname((string) realpath($_SERVER['SCRIPT_FILENAME'] ?? ''));
+        if (is_file("$directory/.env")) {
+            Dotenv::createImmutable($directory)->load();
+        }
+        $this->env = (string) env('FASTOR_ENV', 'production');
+        $this->logger = $logger ?? new Logger();
+
+        $mapper = $this->mapper = new Mapper();
+        $this->maxBodySize = $maxBodySize;
+        $this->router = new Router();
+        $this->container = new Container();
+        $this->compiler = new ParameterCompiler($this->container);
+        $resolver = new ParameterResolver($this, $this->container, $mapper);
+        $this->container->connect($this->compiler, $resolver);
+        $this->container->set(LoggerInterface::class, $this->logger);
+        $this->kernel = new Kernel(
+            $this->router,
+            $this->container,
+            $this->compiler,
+            $resolver,
+            $mapper,
+            $this->logger,
+            $debug ?? $this->isDev(),
+            $accessLog,
+            $webSocketOrigins,
+        );
+        $this->createRunner = fn() => new ServerRunner(
+            $this,
+            $this->kernel,
+            $this->logger,
+            self::number('workers', $workers ?? env('FASTOR_WORKERS'), Engine::cpuCount(), PHP_INT_MAX),
+            $maxMemory,
+            $maxBodySize,
+            $idleTimeout,
+            $settings,
+        );
+
+        if ($docs ?? $this->isDev()) {
+            $this->registerDocRoutes();
+        }
+        self::$instance = $this;
     }
 
+    /** The app created last. Creates one with default settings if there is none. */
+    public static function getInstance(): App
+    {
+        return self::$instance ?? new self();
+    }
+
+    /** @internal */
     public static function resetInstance(): void
     {
         self::$instance = null;
     }
 
-    public static function getInstance(): App
+    public function isRunning(): bool
     {
-        if (self::$instance === null) {
-            self::$instance = new self();
-        }
-        return self::$instance;
+        return $this->running;
     }
 
     public function isDev(): bool
@@ -91,409 +159,300 @@ class App
         return $this->router;
     }
 
-    public function addMiddleware(callable $middleware): self
+    /** @param callable|class-string $middleware fn(Request $request, callable $next): mixed. Also runs for WebSocket handshakes. */
+    public function addMiddleware(callable|string $middleware): self
     {
-        $this->globalMiddleware[] = $middleware;
+        $this->kernel->addMiddleware($middleware);
         return $this;
     }
 
-    public function disableHttp(): self
+    /**
+     * Turn an exception into a response. The handler receives the exception and
+     * the request. Unless it sets a status, that is 500.
+     *
+     * @param class-string<\Throwable> $class Also for its subclasses, if they have no handler themselves.
+     */
+    public function exceptionHandler(string $class, callable $handler): self
     {
-        $this->enableHttp = false;
+        $this->kernel->addExceptionHandler($class, $handler);
         return $this;
     }
 
-    public function disableWs(): self
+    /** Run something in every worker before it handles requests. */
+    public function onStartup(callable $callback): self
     {
-        $this->enableWs = false;
+        $this->startup[] = $callback;
         return $this;
     }
 
-    public function disableLogging(): self
+    /** Run something in every worker when it stops. */
+    public function onShutdown(callable $callback): self
     {
-        $this->enableLogging = false;
-        Logger::disable();
+        $this->shutdown[] = $callback;
         return $this;
     }
 
-    public function enableDebug(): self
+    /**
+     * Register a dependency that is created for every request that uses it.
+     * Use yield instead of return to run code when the request is done:
+     *
+     *     $app->provide(Session::class, function (Request $request) {
+     *         $session = Session::open($request->cookie('sid'));
+     *         yield $session;
+     *         $session->save();
+     *     });
+     */
+    public function provide(string $name, ?callable $factory = null): self
     {
-        $this->debug = true;
-        return $this;
+        $this->container->register($name, new Definition($factory, $factory === null ? $name : null, shared: false));
+        return $this->changed();
     }
 
-    public function isDebug(): bool
+    /**
+     * Register a dependency that is created once per worker and shared by all
+     * requests. Not for database connections: see Runtime\Pool.
+     *
+     * @param callable|null $factory Can be left out for a class that needs no setting up.
+     */
+    public function singleton(string $name, ?callable $factory = null): self
     {
-        return $this->debug;
-    }
-
-    public function useCache(AdapterInterface $adapter): self
-    {
-        $this->cache = new Psr16Cache($adapter);
-        if (isset($this->mapper)) {
-            $this->mapper->reset();
+        if ($factory !== null && new \ReflectionFunction($factory(...))->isGenerator()) {
+            throw new \LogicException("Singleton '$name' cannot use yield, because it is never released. Register it with provide().");
         }
-        return $this;
+        $this->container->register($name, new Definition($factory, $factory === null ? $name : null, shared: true));
+        return $this->changed();
     }
 
-    public function useFileCache(string $directory = 'cache'): self
+    /**
+     * Fill a class from environment variables or .env, and use it as a dependency.
+     * $databaseUrl is DATABASE_URL, and arrays are separated by commas. What is
+     * missing or invalid stops the start.
+     *
+     * @template T of object
+     * @param class-string<T> $class
+     * @param string $prefix "APP_" for APP_DATABASE_URL.
+     * @return T
+     */
+    public function settings(string $class, string $prefix = ''): object
     {
-        return $this->useCache(new FilesystemAdapter('', 0, $directory));
+        $settings = Settings::load($class, $prefix, $this->mapper);
+        $this->setDependency($class, $settings);
+
+        return $settings;
     }
 
-    public function useRedisCache(string $dsn = 'redis://localhost'): self
+    /** The path of a named route. @see Router::url() */
+    public function url(string $name, array $params = []): string
     {
-        $client = RedisAdapter::createConnection($dsn);
-        return $this->useCache(new RedisAdapter($client));
+        return $this->router->url($name, $params);
     }
 
-    public function cache(): \Fastor\Cache\CacheConfigurator
+    /** Use an existing object as a dependency. */
+    public function setDependency(string $name, mixed $instance): self
     {
-        return new \Fastor\Cache\CacheConfigurator($this);
+        $this->container->set($name, $instance);
+        return $this->changed();
     }
 
-    public function getMapper(): Mapper
+    /**
+     * Replace a dependency in a test. resetOverrides() brings the original back.
+     *
+     * @param string|\Closure $dependency Its name, or the function in #[Depends(...)], like current_user(...)
+     */
+    public function override(string|\Closure $dependency, callable $factory): self
     {
-        return $this->mapper;
+        $id = $dependency instanceof \Closure ? $this->compiler->dependencyId($dependency) : $dependency;
+        $this->container->override($id, new Definition($factory, null, shared: false));
+        return $this->changed();
     }
 
-    public function getCache(): Psr16CacheInterface
+    public function resetOverrides(): self
     {
-        return $this->cache;
+        $this->container->resetOverrides();
+        return $this->changed();
     }
 
-    public function registerDependency(string $name, callable $factory): self
-    {
-        $this->factories[$name] = $factory;
-        return $this;
-    }
-
-    public function getFactory(string $name): ?callable
-    {
-        return $this->factories[$name] ?? null;
-    }
-
-    public function getDependency(string $name): mixed
-    {
-        return $this->instances[$name] ?? null;
-    }
-
-    public function setDependency(string $name, mixed $instance): void
-    {
-        $this->instances[$name] = $instance;
-    }
-
+    /**
+     * @template T of object
+     * @param class-string<T>|string $name
+     * @return ($name is class-string<T> ? T : mixed)
+     */
     public function resolve(string $name): mixed
     {
-        return $this->parameterResolver->resolveDependency($name, null);
+        return $this->container->get($name);
     }
 
-    // Proxy methods to Router
-    public function get(string $path, callable|string|array $handler, array $options = []): self
-    {
-        $this->router->get($path, $handler, $options);
-        return $this;
+    public function addRoute(
+        string $method,
+        string $path,
+        callable|string|array $handler,
+        array $options = [],
+        ?string $response = null,
+        ?int $status = null,
+        array $tags = [],
+        ?string $summary = null,
+        array $middleware = [],
+        array $responses = [],
+        ?string $name = null,
+        ?string $description = null,
+        bool $deprecated = false,
+        array $dependencies = [],
+    ): self {
+        $this->router->addRoute($method, $path, $handler, $options, $response, $status, $tags, $summary, $middleware, $responses, $name, $description, $deprecated, $dependencies);
+        return $this->changed();
     }
 
-    public function post(string $path, callable|string|array $handler, array $options = []): self
-    {
-        $this->router->post($path, $handler, $options);
-        return $this;
-    }
-
-    public function put(string $path, callable|string|array $handler, array $options = []): self
-    {
-        $this->router->put($path, $handler, $options);
-        return $this;
-    }
-
-    public function patch(string $path, callable|string|array $handler, array $options = []): self
-    {
-        $this->router->patch($path, $handler, $options);
-        return $this;
-    }
-
-    public function delete(string $path, callable|string|array $handler, array $options = []): self
-    {
-        $this->router->delete($path, $handler, $options);
-        return $this;
-    }
-
-    public function websocket(string $path, callable $handler): self
-    {
-        $this->router->addWsRoute($path, $handler);
-        return $this;
+    /**
+     * @see Router::websocket()
+     * @param callable|null $handler Called for every message. What it returns is sent to the client.
+     * @param callable|null $onOpen Called before the client is connected. Throw an HttpException to refuse it.
+     * @param list<callable|class-string> $middleware Only for this route.
+     */
+    public function websocket(
+        string $path,
+        ?callable $handler = null,
+        ?callable $onOpen = null,
+        ?callable $onClose = null,
+        array $options = [],
+        array $middleware = [],
+    ): self {
+        $this->router->websocket($path, $handler, $onOpen, $onClose, $options, $middleware);
+        return $this->changed();
     }
 
     public function include(Router $router, string $prefix = ''): self
     {
         $this->router->includeRouter($router, $prefix);
-        return $this;
+        return $this->changed();
     }
 
     /**
-     * "Boutique Importer" - recursively loads PHP files in a directory.
-     * If a file returns an array of classes, it treats them as entities and syncs them.
+     * Analyze all routes and dependencies. Mistakes surface here, at startup,
+     * and not when a user hits the route.
      */
-    public function mount(string $directory, string $prefix = ''): void
-    {
-        $directory = rtrim($directory, '/');
-        if (!is_dir($directory)) return;
-
-        $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory));
-        foreach ($files as $file) {
-            if ($file->isFile() && $file->getExtension() === 'php') {
-                $this->includeFile($file->getPathname(), $prefix);
-            }
-        }
-    }
-
-    private function includeFile(string $file, string $prefix = ''): mixed
-    {
-        // Inject $app into the included file scope
-        $app = $this;
-        $params = [$app, $prefix];
-        
-        $result = include $file;
-
-        if (is_callable($result)) {
-            return $result($this, ...$params);
-        }
-
-        return $result;
-    }
-
-
     public function boot(): void
     {
-        // 1. Warm up mapper
-        $this->mapper->boot();
+        $this->kernel->boot();
+    }
 
-        // 2. Warm up reflection and validation plans for all routes
-        foreach ($this->router->getRoutes() as $route) {
-            $handler = $route['handler'];
-            
-            // Warm up handler metadata
-            $metadata = ReflectionCache::getHandlerMetadata($handler);
-
-            // Warm up Request DTOs
-            foreach ($metadata['params'] as $param) {
-                if ($param['type'] && class_exists($param['type']) && !str_starts_with($param['type'], 'Fastor\\')) {
-                    ReflectionCache::getClassMetadata($param['type']);
-                    $this->mapper->getValidationPlan($param['type']);
-                }
-            }
-
-            // Warm up Response DTOs
-            $handlerAttributes = $metadata['attributes'] ?? [];
-            foreach ($handlerAttributes as $attr) {
-                if ($attr instanceof \Fastor\Attributes\Response) {
-                    ReflectionCache::getClassMetadata($attr->model);
-                    $this->mapper->getValidationPlan($attr->model);
-                }
-            }
+    /** Start the server. Does not return until it is stopped. */
+    public function run(?string $host = null, ?int $port = null): void
+    {
+        $this->boot();
+        if (self::$serverDisabled) {
+            return;
         }
+        $host ??= (string) env('FASTOR_HOST', $this->isDev() ? '127.0.0.1' : '0.0.0.0');
+        $port = self::number('port', $port ?? env('PORT'), 8000, 65535);
+
+        $this->runner = ($this->createRunner)();
+        $this->running = true;
+        $this->runner->run($host, $port, $this->router->getWebSocketRoutes() !== []);
+    }
+
+    /** @internal Handle a request without a server. See Testing\TestClient. */
+    public function handle(Request $request, Response $response): void
+    {
+        $this->kernel->handle($request, $response);
+    }
+
+    /** @internal */
+    public function hub(): ?Hub
+    {
+        return $this->runner?->hub() ?? $this->testHub;
+    }
+
+    /** @internal For WebSockets in tests. */
+    public function connectHub(object $server): Hub
+    {
+        return $this->testHub = new Hub($this->kernel, $server, $this->maxBodySize);
+    }
+
+    /** @internal Called in every worker. */
+    public function startup(): void
+    {
+        // What was created before the fork, such as a connection, would be shared by all workers.
+        $this->container->forget();
+        foreach ($this->startup as $callback) {
+            $callback($this);
+        }
+    }
+
+    /** @internal */
+    public function shutdown(): void
+    {
+        foreach ($this->shutdown as $callback) {
+            $callback($this);
+        }
+    }
+
+    /**
+     * Load a main.php without starting its server.
+     *
+     * @internal
+     */
+    public static function load(string $file): self
+    {
+        $script = $_SERVER['SCRIPT_FILENAME'] ?? '';
+        $_SERVER['SCRIPT_FILENAME'] = $file;
+        self::$serverDisabled = true;
+        self::$instance = null;
+        try {
+            (static function () {
+                require func_get_arg(0);
+            })($file);
+        } finally {
+            $_SERVER['SCRIPT_FILENAME'] = $script;
+            self::$serverDisabled = false;
+        }
+
+        return self::$instance ?? throw new \LogicException("$file does not create an App");
+    }
+
+    /** A typo must not become 0, which the server takes for "any free port". */
+    private static function number(string $name, mixed $value, int $default, int $max): int
+    {
+        if ($value === null || $value === '') {
+            return $default;
+        }
+        $number = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => $max]]);
+        if ($number === false) {
+            throw new \InvalidArgumentException("Invalid $name " . var_export($value, true) . ': expected a number '
+                . ($max === PHP_INT_MAX ? 'of at least 1' : "from 1 to $max"));
+        }
+
+        return $number;
+    }
+
+    private function changed(): self
+    {
+        $this->kernel->invalidate();
+        $this->openApi = null;
+        return $this;
     }
 
     private function registerDocRoutes(): void
     {
-        $this->get('/openapi.json', function () {
-            $generator = new OpenApiGenerator();
-            return $generator->generate($this->router->getRoutes());
-        });
+        $this->get($this->openapiUrl, function (Response $response) {
+            $this->openApi ??= Json::encode(
+                new OpenApiGenerator($this->container, $this->title, $this->version, $this->description, $this->openapi)->generate($this->kernel->endpoints())
+            );
+            return $response->end($this->openApi)->header('Content-Type', 'application/json');
+        }, ['hidden' => true]);
 
-        $this->get('/docs', function () {
-            return $this->getSwaggerHtml();
-        });
-    }
-
-    private function getSwaggerHtml(): string
-    {
-        return <<<HTML
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>Fastor API - Swagger UI</title>
-    <link rel="stylesheet" type="text/css" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" >
-    <style>
-      html { box-sizing: border-box; overflow: -moz-scrollbars-vertical; overflow-y: scroll; }
-      *, *:before, *:after { box-sizing: inherit; }
-      body { margin:0; background: #fafafa; }
-    </style>
-</head>
-<body>
-    <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"> </script>
-    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-standalone-preset.js"> </script>
-    <script>
-    window.onload = function() {
-      const ui = SwaggerUIBundle({
-        url: "/openapi.json",
-        dom_id: '#swagger-ui',
-        deepLinking: true,
-        presets: [
-          SwaggerUIBundle.presets.apis,
-          SwaggerUIStandalonePreset
-        ],
-        plugins: [
-          SwaggerUIBundle.plugins.DownloadUrl
-        ],
-        layout: "StandaloneLayout"
-      });
-      window.ui = ui;
-    };
-    </script>
-</body>
-</html>
-HTML;
-    }
-
-
-    public function handleVirtualRequest(FastorRequest $request): FastorResponse
-    {
-        // Mock a Swoole response to capture output
-        $swooleResponse = new class {
-            public int $status = 200;
-            public array $headers = [];
-            public string $content = '';
-            public function status(int $code) { $this->status = $code; }
-            public function header(string $key, string $val) { $this->headers[$key] = $val; }
-            public function end(string $content = '') { $this->content = $content; }
-            public function write(string $content) { $this->content .= $content; }
-        };
-
-        // We need a FastorResponse that wraps our mock
-        $response = new FastorResponse($swooleResponse);
-
-        // Ensure ParameterResolver is initialized
-        if (!$this->parameterResolver) {
-            $this->parameterResolver = new ParameterResolver($this->mapper);
-        }
-
-        $this->handleRequest($request, $response);
-
-        return $response;
-    }
-
-    public function run(?string $host = null, ?int $port = null, string $mode = 'http'): void
-    {
-        $host = $host ?? $this->configuredHost ?? env('FASTOR_HOST', '0.0.0.0');
-        $port = $port ?? $this->configuredPort ?? (int)env('PORT', 8000);
-        $this->running = true;
-
-        $this->boot();
-
-        $this->server = new SwooleServer($host, $port);
-
-        $this->server->set([
-            'worker_num' => 4,
-            'enable_coroutine' => true,
-            'task_worker_num' => 4,
-        ]);
-
-        $this->server->on('Start', function (SwooleServer $server) use ($host, $port) {
-            $protocols = [];
-            if ($this->enableHttp) $protocols[] = 'HTTP';
-            if ($this->enableWs) $protocols[] = 'WS';
-            $protoStr = implode(' & ', $protocols);
-            
-            echo "Fastor server [$protoStr] started at http://$host:$port\n";
-        });
-
-        $this->server->on('WorkerStart', function (SwooleServer $server, int $workerId) {
-            // Re-connect logic should be handled by individual DB drivers
-        });
-
-        if ($this->enableHttp) {
-            $this->server->on('Request', function (SwooleRequest $request, SwooleResponse $response) {
-                $fastorRequest = new FastorRequest($request);
-                $fastorResponse = new FastorResponse($response);
-                $this->handleRequest($fastorRequest, $fastorResponse);
-            });
-        }
-
-        if ($this->enableWs) {
-            $this->server->on('Open', function (SwooleServer $server, SwooleRequest $request) {
-                $fastorRequest = new FastorRequest($request);
-                $this->router->dispatchWs('/', $fastorRequest, $this->parameterResolver, $server);
-            });
-
-            $this->server->on('Message', function (SwooleServer $server, \OpenSwoole\WebSocket\Frame $frame) {
-                $fastorFrame = new \Fastor\WebSocket\Frame($frame);
-                $this->router->dispatchWs('/', $fastorFrame, $this->parameterResolver, $server);
-            });
-        }
-
-        // Background Tasks
-        $this->server->on('Task', function (SwooleServer $server, int $taskId, int $srcWorkerId, mixed $data) {
-            if (is_callable($data)) {
-                $data();
-            }
-        });
-
-        $this->server->start();
-    }
-
-    private function handleRequest(FastorRequest $request, FastorResponse $response): void
-    {
-        if ($this->enableLogging) {
-            Logger::info("Request: {$request->method()} {$request->uri()}");
-        }
-
-        $coreHandler = function ($request) use ($response) {
-            try {
-                $routeResult = $this->router->dispatch(
-                    $request->method(),
-                    $request->uri(),
-                    $request,
-                    $response,
-                    $this->parameterResolver,
-                    $this->server
-                );
-
-                $data = $routeResult['data'];
-                if ($data instanceof FastorResponse) {
-                    return $data;
-                }
-
-                return $response->json($data);
-
-            } catch (HttpException $e) {
-                return $response->status($e->getCode())->json([
-                    'error' => $e->getMessage(),
-                    'code' => $e->getCode()
-                ]);
-            } catch (\Fastor\Exceptions\ValidationException $e) {
-                return $response->status(422)->json([
-                    'error' => 'Validation Failed',
-                    'details' => $e->getErrors()
-                ]);
-            } catch (\Throwable $e) {
-                if ($this->enableLogging) {
-                    Logger::error("Uncaught Exception: {$e->getMessage()}", ['trace' => $e->getTraceAsString()]);
-                }
-                return $response->status(500)->json([
-                    'error' => 'Internal Server Error',
-                    'message' => $this->debug ? $e->getMessage() : null
-                ]);
-            }
-        };
-
-        $stack = new \Fastor\Middleware\MiddlewareStack();
-        foreach ($this->globalMiddleware as $mw) {
-            $stack->add($mw);
-        }
-
-        $finalResponse = $stack->handle($request, $coreHandler);
-        
-        // Final fallback if middleware returned something else
-        if (!$finalResponse instanceof FastorResponse) {
-             if (is_array($finalResponse) || is_object($finalResponse)) {
-                 $response->json($finalResponse);
-             } else {
-                 $response->end((string)$finalResponse);
-             }
+        $filesUrl = rtrim($this->docsUrl, '/');
+        $this->get(
+            $this->docsUrl,
+            fn(Response $response) => $response->html(SwaggerUi::html($this->title, $this->openapiUrl, $filesUrl)),
+            ['hidden' => true]
+        );
+        $files = new StaticFiles(SwaggerUi::DIRECTORY, maxAge: 31_536_000);
+        foreach (array_keys(SwaggerUi::FILES) as $file) {
+            $this->get(
+                "$filesUrl/$file",
+                static fn(Request $request, Response $response) => $files($request, $response, $file),
+                ['hidden' => true]
+            );
         }
     }
 }

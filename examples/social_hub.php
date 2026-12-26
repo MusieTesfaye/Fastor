@@ -7,13 +7,13 @@ require_once __DIR__ . '/SocialHub/post_service.php';
 
 use Examples\SocialHub\RegisterRequest;
 use Examples\SocialHub\PostRequest;
+use Fastor\App;
 use Fastor\WebSocket\Broadcast;
 
-$app = app();
-$app->enableDebug();
+$app = new App(title: 'Social Hub', debug: true, docs: true);
 
 // Initialize Social Hub Services
-registerSocialHubServices($app);
+registerSocialHubServices($app, env('SOCIAL_HUB_DB', sys_get_temp_dir() . '/social_hub.sqlite'));
 registerPostServices($app);
 
 // 1. User Routes (PDO based)
@@ -50,5 +50,6 @@ echo "Try:\n";
 echo "  POST /authors/register  - Register a new author\n";
 echo "  POST /posts             - Create a post & notify WS clients\n";
 echo "  WS   /feed              - Listen for new post notifications\n";
+
 
 $app->run();

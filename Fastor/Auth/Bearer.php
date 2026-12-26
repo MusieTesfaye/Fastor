@@ -1,24 +1,37 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\Auth;
 
-use Fastor\Http\Request;
 use Fastor\Exceptions\HttpException;
+use Fastor\Http\Request;
 
-class Bearer
+/** Extracts the token of the Authorization header. Checking it is up to the app. */
+class Bearer implements SecurityScheme
 {
-    /**
-     * Extracts the Bearer token from the Authorization header.
-     * Returns the token string or throws 401.
-     */
-    public function __invoke(Request $request): string
+    /** @param bool $optional Give null, instead of an error, to clients that send nothing. */
+    public function __construct(private readonly bool $optional = false) {}
+
+    public function __invoke(Request $request): ?string
     {
-        $auth = $request->header('Authorization');
-        
-        if (!$auth || !str_starts_with($auth, 'Bearer ')) {
-            throw new HttpException(401, "Missing or invalid Authorization Bearer header");
+        $header = (string) $request->header('Authorization', '');
+        if ($header === '' && $this->optional) {
+            return null;
+        }
+        if (strncasecmp($header, 'Bearer ', 7) !== 0 || ($token = trim(substr($header, 7))) === '') {
+            throw new HttpException(
+                401,
+                'Missing or invalid Authorization Bearer header',
+                headers: ['WWW-Authenticate' => 'Bearer']
+            );
         }
 
-        return substr($auth, 7);
+        return $token;
+    }
+
+    public function securityScheme(): array
+    {
+        return ['BearerAuth' => ['type' => 'http', 'scheme' => 'bearer']];
     }
 }

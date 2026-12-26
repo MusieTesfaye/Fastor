@@ -1,54 +1,58 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor\WebSocket;
 
-use OpenSwoole\WebSocket\Server;
+use Fastor\Http\Json;
 
-class Broadcast
+/**
+ * Sends to WebSocket clients, whichever worker they are connected to. Only
+ * clients that were accepted by middleware and the open handler get anything.
+ *
+ *     $broadcast->room("chat:$id")->emit('message', $message);
+ */
+final class Broadcast
 {
-    private Server $server;
+    /**
+     * @internal
+     * @param Hub|null $hub Null outside of a server (tests): nobody is connected.
+     */
+    public function __construct(private readonly ?Hub $hub, private readonly ?string $room = null) {}
 
-    public function __construct(Server $server)
+    /** Limit to clients that called $connection->join($room). */
+    public function room(string $room): self
     {
-        $this->server = $server;
+        return new self($this->hub, $room);
     }
 
-    /**
-     * Send a message to all connected clients.
-     */
+    /** Send a message to all clients, or to all in the room. */
     public function all(mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
-        foreach ($this->server->connections as $fd) {
-            if ($this->server->isEstablished($fd)) {
-                $this->server->push($fd, $payload);
-            }
-        }
+        $this->hub?->broadcast(self::encode($data), $this->room);
     }
 
-    /**
-     * Send a message to specific client IDs (FDs).
-     */
+    /** Send {"event": ..., "data": ...}. */
+    public function emit(string $event, mixed $data = null): void
+    {
+        $this->all(['event' => $event, 'data' => $data]);
+    }
+
+    /** Send a message to specific client IDs (FDs). */
     public function to(array $fds, mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
-        foreach ($fds as $fd) {
-            if ($this->server->isEstablished($fd)) {
-                $this->server->push($fd, $payload);
-            }
-        }
+        $this->hub?->broadcast(self::encode($data), $this->room, only: $fds);
     }
 
-    /**
-     * Send a message to everyone except the specified FDs.
-     */
+    /** Send a message to everyone except the specified FDs. */
     public function except(array $excludeFds, mixed $data): void
     {
-        $payload = is_string($data) ? $data : json_encode($data);
-        foreach ($this->server->connections as $fd) {
-            if (!in_array($fd, $excludeFds) && $this->server->isEstablished($fd)) {
-                $this->server->push($fd, $payload);
-            }
-        }
+        $this->hub?->broadcast(self::encode($data), $this->room, except: $excludeFds);
+    }
+
+    /** @internal */
+    public static function encode(mixed $data): string
+    {
+        return is_string($data) ? $data : Json::encode($data);
     }
 }

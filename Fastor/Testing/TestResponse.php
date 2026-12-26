@@ -37,8 +37,11 @@ class TestResponse
         }
 
         foreach ($data as $key => $value) {
-            if (!isset($actual[$key]) || $actual[$key] !== $value) {
-                throw new \Exception("JSON mismatch at key '$key'. Expected " . json_encode($value) . ", got " . json_encode($actual[$key] ?? null));
+            if (!is_array($actual) || !array_key_exists($key, $actual)) {
+                throw new \Exception("JSON has no key '$key': $content");
+            }
+            if ($actual[$key] !== $value) {
+                throw new \Exception("JSON mismatch at key '$key'. Expected " . json_encode($value) . ", got " . json_encode($actual[$key]));
             }
         }
 

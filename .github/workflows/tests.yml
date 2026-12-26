@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: PHP ${{ matrix.php }}, ${{ matrix.extension }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { php: '8.5', extension: openswoole }
+          - { php: '8.5', extension: swoole-6.3.3 }
+          - { php: '8.6', extension: openswoole }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, pcntl, posix, ${{ matrix.extension }}
+          coverage: none
+        env:
+          fail-fast: true
+      - run: php --ri openswoole || php --ri swoole
+      - run: composer validate --strict
+      - run: composer install --no-interaction --no-progress
+      - run: php tests/run.php
+      - run: php tests/Server/run.php
+        env:
+          FASTOR_TEST_LOG: ${{ runner.temp }}/server.log
+      - if: failure()
+        run: cat "$RUNNER_TEMP/server.log" || true
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+        env:
+          fail-fast: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: composer install --no-interaction --no-progress
+      - run: php docs/test.php
+      - run: pip install -r docs/requirements.txt
+      - run: python3 docs/build.py

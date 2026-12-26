@@ -1,88 +1,141 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor;
 
-use Fastor\Http\Request;
-use Fastor\WebSocket\Frame;
+use Fastor\Routing\HttpVerbs;
 use FastRoute\Dispatcher;
 use FastRoute\RouteCollector;
-use OpenSwoole\Http\Server as SwooleServer;
-use function FastRoute\simpleDispatcher;
-use Fastor\Http\Response;
+use FastRoute\RouteParser\Std;
 
+use function FastRoute\simpleDispatcher;
+
+/**
+ * A group of routes. Use it to split an application into files:
+ *
+ *     $users = new Router(prefix: '/users', tags: ['users']);
+ *     $users->get('/{id}', ...);
+ *     $app->include($users);
+ */
 class Router
 {
+    use HttpVerbs;
+
+    /** @var list<array{method: string, path: string, handler: mixed, options: array, middleware: list<callable|string>, dependencies: list<string|\Closure>, name: ?string}> */
     private array $routes = [];
+    /** @var list<array{path: string, message: ?callable, open: ?callable, close: ?callable, options: array, middleware: list<callable|string>, dependencies: list<string|\Closure>}> */
     private array $wsRoutes = [];
+    /** @var list<array<string, string>> Regular expression of each path parameter, per route. */
+    private array $patterns = [];
+    /** @var list<array<string, string>> */
+    private array $wsPatterns = [];
     private ?Dispatcher $dispatcher = null;
     private ?Dispatcher $wsDispatcher = null;
-    private array $routeMiddleware = [];
 
-    public function addRoute(string $method, string $path, callable|string|array $handler, array $options = []): self
-    {
+    /**
+     * @param list<string> $tags
+     * @param list<callable|class-string> $middleware Runs for every route of this router, WebSockets included.
+     * @param list<string|\Closure> $dependencies Run before every handler: [current_user(...)]. For WebSockets, during the handshake.
+     * @param array<int, string> $responses Other responses of all routes, for the documentation.
+     */
+    public function __construct(
+        private readonly string $prefix = '',
+        private readonly array $tags = [],
+        private readonly array $middleware = [],
+        private readonly array $dependencies = [],
+        private readonly array $responses = [],
+    ) {}
+
+    public function addRoute(
+        string $method,
+        string $path,
+        callable|string|array $handler,
+        array $options = [],
+        ?string $response = null,
+        ?int $status = null,
+        array $tags = [],
+        ?string $summary = null,
+        array $middleware = [],
+        array $responses = [],
+        ?string $name = null,
+        ?string $description = null,
+        bool $deprecated = false,
+        array $dependencies = [],
+    ): self {
+        $options += array_filter([
+            'responses' => $responses + $this->responses,
+            'response_model' => $response,
+            'status' => $status,
+            'tags' => $tags !== [] ? $tags : $this->tags,
+            'summary' => $summary,
+            'description' => $description,
+            'deprecated' => $deprecated ?: null,
+        ], static fn($option) => $option !== null && $option !== []);
+
         $this->routes[] = [
             'method' => strtoupper($method),
-            'path' => $path,
+            'path' => self::join($this->prefix, $path),
             'handler' => $handler,
-            'options' => $options
+            'options' => $options,
+            'middleware' => [...$this->middleware, ...$middleware],
+            'dependencies' => [...$this->dependencies, ...$dependencies],
+            'name' => $name,
         ];
         $this->dispatcher = null;
         return $this;
     }
 
-    public function get(string $path, callable|string|array $handler, array $options = []): self
-    {
-        return $this->addRoute('GET', $path, $handler, $options);
-    }
-
-    public function post(string $path, callable|string|array $handler, array $options = []): self
-    {
-        return $this->addRoute('POST', $path, $handler, $options);
-    }
-
-    public function put(string $path, callable|string|array $handler, array $options = []): self
-    {
-        return $this->addRoute('PUT', $path, $handler, $options);
-    }
-
-    public function patch(string $path, callable|string|array $handler, array $options = []): self
-    {
-        return $this->addRoute('PATCH', $path, $handler, $options);
-    }
-
-    public function delete(string $path, callable|string|array $handler, array $options = []): self
-    {
-        return $this->addRoute('DELETE', $path, $handler, $options);
-    }
-
-    public function addWsRoute(string $path, callable $handler): self
-    {
-        $this->wsRoutes[] = [$path, $handler];
+    /**
+     * Handle WebSocket clients that connect to $path. Handlers take the same
+     * parameters as routes, plus Frame and Connection.
+     *
+     * Middleware and $onOpen run before the client is connected. Both can refuse
+     * it with an exception, which it receives as an HTTP error. Messages of a
+     * client are handled one after another.
+     *
+     * @param callable|null $handler Called for every message. What it returns is sent to the client.
+     * @param array $options Readable by middleware as the "route_options" attribute.
+     * @param list<callable|class-string> $middleware Only for this route.
+     */
+    public function websocket(
+        string $path,
+        ?callable $handler = null,
+        ?callable $onOpen = null,
+        ?callable $onClose = null,
+        array $options = [],
+        array $middleware = [],
+    ): self {
+        $this->wsRoutes[] = [
+            'path' => self::join($this->prefix, $path),
+            'message' => $handler,
+            'open' => $onOpen,
+            'close' => $onClose,
+            'options' => $options,
+            'middleware' => [...$this->middleware, ...$middleware],
+            'dependencies' => $this->dependencies,
+        ];
         $this->wsDispatcher = null;
         return $this;
     }
 
     public function includeRouter(Router $router, string $prefix = ''): self
     {
-        $prefix = rtrim($prefix, '/');
-        foreach ($router->routes as $index => $route) {
-            $newPath = $prefix . '/' . ltrim($route['path'], '/');
-            $newIndex = count($this->routes);
-            $this->routes[] = [
-                'method' => $route['method'],
-                'path' => $newPath,
-                'handler' => $route['handler'],
-                'options' => $route['options']
-            ];
-            
-            if (isset($router->routeMiddleware[$index])) {
-                $this->routeMiddleware[$newIndex] = $router->routeMiddleware[$index];
+        $prefix = self::join($this->prefix, $prefix);
+        foreach ($router->routes as $route) {
+            $route['path'] = self::join($prefix, $route['path']);
+            $route['middleware'] = [...$this->middleware, ...$route['middleware']];
+            $route['dependencies'] = [...$this->dependencies, ...$route['dependencies']];
+            if ($this->responses !== []) {
+                $route['options']['responses'] = ($route['options']['responses'] ?? []) + $this->responses;
             }
+            $this->routes[] = $route;
         }
-
         foreach ($router->wsRoutes as $route) {
-            $newPath = $prefix . '/' . ltrim($route[0], '/');
-            $this->wsRoutes[] = [$newPath, $route[1]];
+            $route['path'] = self::join($prefix, $route['path']);
+            $route['middleware'] = [...$this->middleware, ...$route['middleware']];
+            $route['dependencies'] = [...$this->dependencies, ...$route['dependencies']];
+            $this->wsRoutes[] = $route;
         }
 
         $this->dispatcher = null;
@@ -95,161 +148,174 @@ class Router
         return $this->routes;
     }
 
-    public function middleware(callable $middleware): self
+    public function getWebSocketRoutes(): array
     {
-        // Apply middleware to the last added route
-        $lastRouteIndex = count($this->routes) - 1;
-        if ($lastRouteIndex >= 0) {
-            $this->routeMiddleware[$lastRouteIndex][] = $middleware;
+        return $this->wsRoutes;
+    }
+
+    /** Add middleware to the last added route. */
+    public function middleware(callable|string $middleware): self
+    {
+        if ($this->routes !== []) {
+            $this->routes[array_key_last($this->routes)]['middleware'][] = $middleware;
         }
         return $this;
     }
 
+    /** Set the "public" option of the last added route. */
     public function public(): self
     {
-        $lastRouteIndex = count($this->routes) - 1;
-        if ($lastRouteIndex >= 0) {
-            $this->routes[$lastRouteIndex]['options']['public'] = true;
+        if ($this->routes !== []) {
+            $this->routes[array_key_last($this->routes)]['options']['public'] = true;
         }
         return $this;
+    }
+
+    /** @internal Options of the route that would handle a request. */
+    public function preMatch(string $method, string $uri): array
+    {
+        [$index] = $this->match($method, $uri);
+        return $index === null ? [] : $this->routes[$index]['options'];
     }
 
     /**
-     * Pre-match a route to get its options BEFORE the middleware stack runs.
-     * This is critical so middleware can read options like 'public' to decide 
-     * whether to apply auth checks etc.
+     * The path of a named route. Parameters that are not in the path become the query string.
+     *
+     * @param array<string, scalar|\Stringable|\BackedEnum|array> $params
      */
-    public function preMatch(string $method, string $uri): array
+    public function url(string $name, array $params = []): string
     {
-        $this->buildDispatcher();
-        $routeInfo = $this->dispatcher->dispatch($method, $uri);
-        if ($routeInfo[0] === \FastRoute\Dispatcher::FOUND) {
-            $index = $routeInfo[1]['index'];
-            return $this->routes[$index]['options'] ?? [];
-        }
-        return [];
-    }
+        $route = array_find($this->routes, static fn(array $route) => $route['name'] === $name)
+            ?? throw new \InvalidArgumentException("No route is named '$name'.");
 
-    private function buildDispatcher(): void
-    {
-        if ($this->dispatcher === null) {
-            $this->dispatcher = simpleDispatcher(function (RouteCollector $r) {
-                foreach ($this->routes as $index => $route) {
-                    $r->addRoute($route['method'], $route['path'], ['handler' => $route['handler'], 'index' => $index]);
+        // The longest variant that has all its parameters: optional segments come last.
+        foreach (array_reverse(new Std()->parse($route['path'])) as $variant) {
+            $path = '';
+            $query = $params;
+            foreach ($variant as $part) {
+                if (is_string($part)) {
+                    $path .= $part;
+                    continue;
                 }
-            });
+                [$key, $regex] = $part;
+                if (!isset($params[$key])) {
+                    $missing = $key;
+                    continue 2;
+                }
+                $value = (string) ($params[$key] instanceof \BackedEnum ? $params[$key]->value : $params[$key]);
+                if (preg_match("~^(?:$regex)$~D", $value) !== 1) {
+                    throw new \InvalidArgumentException("'$value' does not fit {{$key}} in the path of '$name'.");
+                }
+                // Only a pattern that allows slashes gets here with one.
+                $path .= str_replace('%2F', '/', rawurlencode($value));
+                unset($query[$key]);
+            }
+
+            return $path . ($query === [] ? '' : '?' . http_build_query($query, encoding_type: PHP_QUERY_RFC3986));
         }
+
+        throw new \InvalidArgumentException("The path of '$name' needs a value for {{$missing}}.");
     }
 
-    public function dispatch(string $method, string $uri, Request $request, Response $response, ParameterResolver $resolver, ?SwooleServer $server = null): mixed
+    /**
+     * Build the dispatchers. Rejects paths that conflict.
+     *
+     * @internal
+     */
+    public function boot(): void
     {
-        $this->buildDispatcher();
-
-        $routeInfo = $this->dispatcher->dispatch($method, $uri);
-
-        if ($routeInfo[0] !== \FastRoute\Dispatcher::FOUND) {
-             // Dispatcher handles the 404/405 below
+        $names = array_count_values(array_filter(array_column($this->routes, 'name'), is_string(...)));
+        if (($twice = array_search(true, array_map(static fn(int $count) => $count > 1, $names), true)) !== false) {
+            throw new \LogicException("Two routes are named '$twice'.");
         }
+        [$this->dispatcher, $this->patterns] = self::compile($this->routes);
+        [$this->wsDispatcher, $this->wsPatterns] = self::compile($this->wsRoutes);
+    }
 
-        switch ($routeInfo[0]) {
-            case \FastRoute\Dispatcher::NOT_FOUND:
-                throw new \Fastor\Exceptions\HttpException(404, 'Not Found');
-            case \FastRoute\Dispatcher::METHOD_NOT_ALLOWED:
-                throw new \Fastor\Exceptions\HttpException(405, 'Method Not Allowed');
-            case \FastRoute\Dispatcher::FOUND:
-                $handlerInfo = $routeInfo[1];
-                $vars = $routeInfo[2];
-                $index = $handlerInfo['index'];
-                $options = $this->routes[$index]['options'] ?? [];
+    /**
+     * @internal
+     * @return array{?int, array<string, string>, list<string>, ?string} Route index, path parameters,
+     *     allowed methods, and the path to redirect to if only the trailing slash is wrong.
+     */
+    public function match(string $method, string $path): array
+    {
+        $this->dispatcher ?? $this->boot();
 
-                // Attach options to request for middleware access
-                $request->setAttribute('route_options', $options);
-                
-                $metadata = ReflectionCache::getHandlerMetadata($handlerInfo['handler']);
-                
-                $coreHandler = function ($request) use ($handlerInfo, $vars, $response, $resolver, $server, $metadata) {
-                    return $this->resolveAndCall($handlerInfo['handler'], $vars, $request, $response, $resolver, $server, $metadata);
-                };
+        return self::dispatch($this->dispatcher, $this->patterns, $method, $path);
+    }
 
-                if (isset($this->routeMiddleware[$index])) {
-                    $stack = new \Fastor\Middleware\MiddlewareStack();
-                    foreach ($this->routeMiddleware[$index] as $mw) {
-                        $stack->add($mw);
+    /**
+     * @internal
+     * @return array{?int, array<string, string>, list<string>, ?string}
+     */
+    public function matchWebSocket(string $path): array
+    {
+        $this->wsDispatcher ?? $this->boot();
+
+        return self::dispatch($this->wsDispatcher, $this->wsPatterns, 'GET', $path);
+    }
+
+    private static function compile(array $routes): array
+    {
+        $patterns = [];
+        $dispatcher = simpleDispatcher(static function (RouteCollector $collector) use ($routes, &$patterns) {
+            foreach ($routes as $index => $route) {
+                $collector->addRoute($route['method'] ?? 'GET', $route['path'], $index);
+                $patterns[$index] = [];
+                foreach (new Std()->parse($route['path']) as $variant) {
+                    foreach (array_filter($variant, is_array(...)) as [$name, $regex]) {
+                        $patterns[$index][$name] = "~^(?:$regex)$~D";
                     }
-                    $data = $stack->handle($request, $coreHandler);
-                } else {
-                    $data = $coreHandler($request);
                 }
+            }
+        });
 
-                return ['data' => $data, 'options' => $options];
-        }
-
-        return null;
+        return [$dispatcher, $patterns];
     }
 
-    public function dispatchWs(string $uri, Request|Frame $request, ParameterResolver $resolver, ?SwooleServer $server = null): mixed
+    private static function dispatch(Dispatcher $dispatcher, array $patterns, string $method, string $path): array
     {
-        if ($this->wsDispatcher === null) {
-            $this->wsDispatcher = simpleDispatcher(function (RouteCollector $r) {
-                foreach ($this->wsRoutes as $index => $route) {
-                    $r->addRoute('GET', $route[0], ['handler' => $route[1], 'index' => $index]);
+        $result = $dispatcher->dispatch($method, $path);
+
+        if ($result[0] === Dispatcher::FOUND) {
+            $params = $result[2];
+            foreach ($params as $name => $value) {
+                if (str_contains($value, '%')) {
+                    // The pattern was matched against "%2e%2e%2f", but the handler gets "../".
+                    $value = $params[$name] = rawurldecode($value);
+                    if (str_contains($value, "\0") || preg_match($patterns[$result[1]][$name], $value) !== 1) {
+                        return [null, [], [], null];
+                    }
                 }
-            });
+            }
+            return [$result[1], $params, [], null];
+        }
+        if ($result[0] === Dispatcher::METHOD_NOT_ALLOWED) {
+            return [null, [], $result[1], null];
         }
 
-        $routeInfo = $this->wsDispatcher->dispatch('GET', $uri);
-
-        if ($routeInfo[0] === Dispatcher::FOUND) {
-            $handlerInfo = $routeInfo[1];
-            $vars = $routeInfo[2];
-            
-            try {
-                $args = $resolver->resolve($handlerInfo['handler'], $vars, $request);
-                return call_user_func_array($handlerInfo['handler'], $args);
-            } catch (\Throwable $e) {
-                // Ignore errors on Open if it's just a parameter mismatch
-                if ($request instanceof Request) {
-                    return null;
-                }
-                throw $e;
+        // Browsers take "//host" and "/\\host" for another site.
+        if ($path !== '/' && preg_match('~^/[\x00-\x20/\\\\]~', $path) !== 1) {
+            $other = str_ends_with($path, '/') ? substr($path, 0, -1) : "$path/";
+            if ($dispatcher->dispatch($method, $other)[0] === Dispatcher::FOUND) {
+                return [null, [], [], $other];
             }
         }
 
-        return null;
+        return [null, [], [], null];
     }
 
-    private function resolveAndCall($handler, array $pathVars, $request, Response $response, ParameterResolver $resolver, ?SwooleServer $server = null, ?array $metadata = null): mixed
+    private static function join(string $prefix, string $path): string
     {
-        $resolver->setResponse($response);
-        $metadata ??= ReflectionCache::getHandlerMetadata($handler);
-        $args = $resolver->resolve($handler, $pathVars, $request);
+        $prefix = rtrim($prefix, '/');
+        $path = ltrim($path, '/');
 
-        $result = null;
-        if (is_callable($handler)) {
-            $result = call_user_func_array($handler, $args);
-        } elseif (is_string($handler) && str_contains($handler, '@')) {
-            [$class, $method] = explode('@', $handler);
-            $instance = new $class();
-            $result = call_user_func_array([$instance, $method], $args);
-        } else {
-            throw new \Exception('Invalid handler', 500);
-        }
-
-        // 1. Response Validation (via Attribute)
-        foreach ($metadata['attributes'] as $attr) {
-            if ($attr instanceof \Fastor\Attributes\Response) {
-                $mapper = App::getInstance()->getMapper();
-                return $mapper->map($attr->model, $result);
-            }
-        }
-
-        // 2. Response Validation (via return type hint)
-        $returnType = $metadata['return_type'] ?? null;
-        if ($returnType && class_exists($returnType) && !str_starts_with($returnType, 'Fastor\\') && !str_starts_with($returnType, 'OpenSwoole\\')) {
-            $mapper = App::getInstance()->getMapper();
-            return $mapper->map($returnType, $result);
-        }
-
-        return $result;
+        return match (true) {
+            $prefix === '' => "/$path",
+            $path === '' => $prefix,
+            // "/users" + "[/{id}]"
+            $path[0] === '[' => $prefix . $path,
+            default => "$prefix/$path",
+        };
     }
 }

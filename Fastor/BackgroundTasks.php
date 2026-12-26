@@ -1,26 +1,42 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Fastor;
 
-use OpenSwoole\Http\Server;
+use Psr\Log\LoggerInterface;
 
+/**
+ * Work to do after the response has been sent, in the same coroutine. Dropped
+ * when the request fails, so nobody gets a confirmation of what did not happen.
+ *
+ *     $app->post('/signup', function (Signup $data, BackgroundTasks $tasks) {
+ *         $tasks->add(send_welcome_email(...), $data->email);
+ *         return ['ok' => true];
+ *     });
+ */
 class BackgroundTasks
 {
-    private Server $server;
+    /** @var list<array{callable, array}> */
+    private array $tasks = [];
 
-    public function __construct(Server $server)
+    public function add(callable $task, mixed ...$args): self
     {
-        $this->server = $server;
+        $this->tasks[] = [$task, $args];
+        return $this;
     }
 
-    /**
-     * Add a task to be executed in the background.
-     * Note: The task must be a closure and will be serialized.
-     */
-    public function add(callable $task): void
+    /** @internal */
+    public function run(LoggerInterface $logger): void
     {
-        // Swoole's task() expects a value that can be serialized.
-        // We wrap the closure in a way that the worker can execute it.
-        $this->server->task($task);
+        // A task may add more tasks, so take them one by one.
+        while ($next = array_shift($this->tasks)) {
+            [$task, $args] = $next;
+            try {
+                $task(...$args);
+            } catch (\Throwable $e) {
+                $logger->error('Background task failed: ' . $e->getMessage(), ['exception' => $e]);
+            }
+        }
     }
 }

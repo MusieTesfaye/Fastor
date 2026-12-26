@@ -14,18 +14,6 @@ if (!function_exists('app')) {
     }
 }
 
-if (!function_exists('cache')) {
-    /**
-     * Get the Cache configurator instance.
-     *
-     * @return \Fastor\Cache\CacheConfigurator
-     */
-    function cache(): \Fastor\Cache\CacheConfigurator
-    {
-        return app()->cache();
-    }
-}
-
 if (!function_exists('env')) {
     /**
      * Gets the value of an environment variable.
@@ -41,6 +29,8 @@ if (!function_exists('env')) {
         if ($value === false) {
             return $default;
         }
+
+        $value = (string) $value;
 
         switch (strtolower($value)) {
             case 'true':
@@ -67,12 +57,11 @@ if (!function_exists('env')) {
 
 if (!function_exists('abort')) {
     /**
-     * Throw an exception or return a response (to be implemented).
+     * Stop the request with an HTTP error.
      */
-    function abort(int $code, string $message = '')
+    function abort(int $code, string $message = ''): never
     {
-        // For now, just throw a generic exception
-        throw new \Exception($message, $code);
+        throw new \Fastor\Exceptions\HttpException($code, $message);
     }
 }
 if (!function_exists('request')) {
@@ -81,7 +70,7 @@ if (!function_exists('request')) {
      */
     function request(): \Fastor\Http\Request
     {
-        return \OpenSwoole\Coroutine::getContext()['request'];
+        return \Fastor\Runtime\Context::request();
     }
 }
 
@@ -91,7 +80,7 @@ if (!function_exists('response')) {
      */
     function response(): \Fastor\Http\Response
     {
-        return \OpenSwoole\Coroutine::getContext()['response'];
+        return request()->scope->response;
     }
 }
 
@@ -101,6 +90,6 @@ if (!function_exists('cpu_count')) {
      */
     function cpu_count(): int
     {
-        return \OpenSwoole\Util::getCPUNum();
+        return \Fastor\Runtime\Engine::cpuCount();
     }
 }

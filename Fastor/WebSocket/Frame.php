@@ -2,16 +2,10 @@
 
 namespace Fastor\WebSocket;
 
-use OpenSwoole\WebSocket\Frame as SwooleFrame;
-
 class Frame
 {
-    private SwooleFrame $swooleFrame;
-
-    public function __construct(SwooleFrame $swooleFrame)
-    {
-        $this->swooleFrame = $swooleFrame;
-    }
+    /** @param object $swooleFrame The OpenSwoole or Swoole frame. */
+    public function __construct(private readonly object $swooleFrame) {}
 
     public function data(): mixed
     {
@@ -33,8 +27,22 @@ class Frame
         return $this->swooleFrame->finish;
     }
 
-    public function swoole(): SwooleFrame
+    public function swoole(): object
     {
         return $this->swooleFrame;
+    }
+
+    /** The message decoded from JSON, or null when it is not valid JSON. */
+    public function json(): mixed
+    {
+        return json_decode($this->swooleFrame->data, true);
+    }
+
+    public function __get(string $name): mixed
+    {
+        return match ($name) {
+            'data', 'fd', 'opcode', 'finish' => $this->swooleFrame->$name,
+            default => null,
+        };
     }
 }

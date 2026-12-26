@@ -13,7 +13,7 @@ namespace {
 
     function registerPostServices(\Fastor\App $app) {
         // Register Cycle ORM as a dependency
-        $app->registerDependency(\Cycle\ORM\ORMInterface::class, function() {
+        $app->singleton(\Cycle\ORM\ORMInterface::class, function() {
             return new class implements \Cycle\ORM\ORMInterface {
                 public function getRepository(string $role) {
                     return new class {
